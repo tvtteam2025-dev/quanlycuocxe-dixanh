@@ -5944,18 +5944,33 @@ def rounded_overtime_minutes(total_minutes: int) -> int:
     return (hours + 1) * 60
 
 
-def cargo_overtime_before_lunch_from_clock_minutes(shift_start: Any, shift_end: Any) -> int:
-    """Return Cargo overtime beyond nine standard hours, before deducting lunch."""
-    return rounded_overtime_minutes(cargo_shift_minutes(shift_start, shift_end) - 9 * 60)
+def cargo_standard_work_hours(raw_value: Any) -> float:
+    """Read Cargo standard hours from DANH_SACH_LEN_CA, falling back to 9 hours."""
+    hours = localized_number(raw_value)
+    return hours if 0 < hours <= 24 else 9.0
 
 
-def cargo_overtime_from_clock_minutes(shift_start: Any, shift_end: Any, lunch_break_hours: Any) -> int:
-    """Calculate paid Cargo overtime after nine standard hours and the declared lunch break."""
+def cargo_overtime_before_lunch_from_clock_minutes(
+    shift_start: Any, shift_end: Any, standard_work_hours: Any = 9
+) -> int:
+    """Return Cargo overtime beyond the per-shift standard hours, before lunch."""
+    standard_minutes = round(cargo_standard_work_hours(standard_work_hours) * 60)
+    return rounded_overtime_minutes(cargo_shift_minutes(shift_start, shift_end) - standard_minutes)
+
+
+def cargo_overtime_from_clock_minutes(
+    shift_start: Any,
+    shift_end: Any,
+    lunch_break_hours: Any,
+    standard_work_hours: Any = 9,
+) -> int:
+    """Calculate paid Cargo overtime after per-shift standard hours and lunch."""
     try:
         lunch_break_minutes = round(max(0.0, min(24.0, float(lunch_break_hours or 0))) * 60)
     except (TypeError, ValueError):
         lunch_break_minutes = 0
-    overtime_minutes = cargo_shift_minutes(shift_start, shift_end) - 9 * 60 - lunch_break_minutes
+    standard_minutes = round(cargo_standard_work_hours(standard_work_hours) * 60)
+    overtime_minutes = cargo_shift_minutes(shift_start, shift_end) - standard_minutes - lunch_break_minutes
     return rounded_overtime_minutes(overtime_minutes)
 
 
@@ -6193,10 +6208,12 @@ def accounting_payroll_rows(month: str, view_type: str) -> dict[str, Any]:
                 if (overrides.get(key) or events.get(key) or "KL") == "X":
                     overtime_source = overtime_events.get(key) or {}
                     recorded_daily_overtime_minutes = cargo_overtime_before_lunch_from_clock_minutes(
-                        overtime_source.get("gioBatDau"), overtime_source.get("gioKetThuc")
+                        overtime_source.get("gioBatDau"), overtime_source.get("gioKetThuc"),
+                        overtime_source.get("soGioLamChuan"),
                     )
                     daily_overtime_minutes = cargo_overtime_from_clock_minutes(
-                        overtime_source.get("gioBatDau"), overtime_source.get("gioKetThuc"), lunch_break_hours
+                        overtime_source.get("gioBatDau"), overtime_source.get("gioKetThuc"),
+                        lunch_break_hours, overtime_source.get("soGioLamChuan"),
                     )
                     recorded_overtime_minutes += recorded_daily_overtime_minutes
                     overtime_minutes += daily_overtime_minutes
@@ -6431,7 +6448,7 @@ def _payroll_detail_sources(month: str, view_type: str, payroll_rows: list[dict[
             work_date = datetime(year, month_number, day)
             mark = attendance_overrides.get(f"{code}:{day}") or attendance_events.get(f"{code}:{day}") or "KL"
             overtime_source = overtime_events.get(f"{code}:{day}") or {}
-            overtime_minutes = cargo_overtime_from_clock_minutes(overtime_source.get("gioBatDau"), overtime_source.get("gioKetThuc"), lunch_break_hours) if view_type == "cargo" and mark == "X" else 0
+            overtime_minutes = cargo_overtime_from_clock_minutes(overtime_source.get("gioBatDau"), overtime_source.get("gioKetThuc"), lunch_break_hours, overtime_source.get("soGioLamChuan")) if view_type == "cargo" and mark == "X" else 0
             rows.append({
                 "date": work_date,
                 "weekday": weekday_labels[work_date.weekday()],
@@ -6440,8 +6457,8 @@ def _payroll_detail_sources(month: str, view_type: str, payroll_rows: list[dict[
                 "workDay": 1 if mark == "X" else 0,
                 "holidayBonusEligible": mark == "X" and (view_type != "cargo" or f"{code}:{day}" in holiday_bonus_eligible_keys),
                 "lunchBreakHours": lunch_break_hours,
-                "standardWorkHours": 9,
-                "recordedOvertimeMinutes": cargo_overtime_before_lunch_from_clock_minutes(overtime_source.get("gioBatDau"), overtime_source.get("gioKetThuc")) if view_type == "cargo" and mark == "X" else 0,
+                "standardWorkHours": cargo_standard_work_hours(overtime_source.get("soGioLamChuan")),
+                "recordedOvertimeMinutes": cargo_overtime_before_lunch_from_clock_minutes(overtime_source.get("gioBatDau"), overtime_source.get("gioKetThuc"), overtime_source.get("soGioLamChuan")) if view_type == "cargo" and mark == "X" else 0,
                 "overtimeMinutes": overtime_minutes,
                 "overtimePay": round(overtime_minutes / 60 * 30_000) if view_type == "cargo" else 0,
                 "shiftStart": str(overtime_source.get("gioBatDau") or "").strip(),
@@ -6768,7 +6785,7 @@ def _build_driver_payslip_workbook(
     )
     if is_cargo:
         formula_note += "Thưởng đủ công: Nhân Viên Áp Tải 500.000 VNĐ, các chức vụ Xe Hàng khác 1.000.000 VNĐ. "
-        formula_note += "Giờ tăng ca tính lương mỗi ngày = tối đa(Giờ kết thúc - Giờ bắt đầu - 9 giờ công chuẩn - Giờ nghỉ trưa, 0), sau đó làm tròn theo quy định; không dùng cột giờ tăng ca từ Danh sách lên ca. "
+        formula_note += "Giờ tăng ca tính lương mỗi ngày = tối đa(Giờ kết thúc - Giờ bắt đầu - soGioLamChuan của ca - Giờ nghỉ trưa, 0), sau đó làm tròn theo quy định; nếu soGioLamChuan trống hoặc không hợp lệ thì dùng 9 giờ. "
         formula_note += "Thưởng ngày công tăng ca = ((Lương cơ bản + Phụ cấp) / Công chuẩn) × 1,5 × Số ngày còn phép. "
     formula_note += "Thực nhận = Lương gộp - Tổng khoản trừ." if is_cargo else "Thưởng đủ công khi Công thực tế + Số ngày lễ đã khai báo ≥ Công chuẩn. Thực nhận = Lương cơ bản theo ngày công thường - Tổng khoản trừ + Thưởng đủ công + Thưởng ngày lễ + Thưởng doanh thu 10% + Thưởng tiết kiệm xăng - Thu vượt định mức."
     summary.cell(current_row, 1, formula_note)
@@ -7451,8 +7468,9 @@ def export_accounting_attendance(request: Request, month: str = "", viewType: st
                 is_working = bool(source) and "len ca" in normalize_text(source.get("trangThaiLenXuongCa"))
                 lunch_break_hours = lunch_break_by_driver.get(code, 0)
                 shift_minutes = cargo_shift_minutes(source.get("gioBatDau"), source.get("gioKetThuc")) if is_working else 0
-                recorded_overtime_minutes = cargo_overtime_before_lunch_from_clock_minutes(source.get("gioBatDau"), source.get("gioKetThuc")) if is_working else 0
-                overtime_minutes = cargo_overtime_from_clock_minutes(source.get("gioBatDau"), source.get("gioKetThuc"), lunch_break_hours) if is_working else 0
+                standard_work_hours = cargo_standard_work_hours(source.get("soGioLamChuan")) if is_working else 9
+                recorded_overtime_minutes = cargo_overtime_before_lunch_from_clock_minutes(source.get("gioBatDau"), source.get("gioKetThuc"), source.get("soGioLamChuan")) if is_working else 0
+                overtime_minutes = cargo_overtime_from_clock_minutes(source.get("gioBatDau"), source.get("gioKetThuc"), lunch_break_hours, source.get("soGioLamChuan")) if is_working else 0
                 values = [
                     day,
                     datetime(year, month_number, day),
@@ -7460,7 +7478,7 @@ def export_accounting_attendance(request: Request, month: str = "", viewType: st
                     clock_value(source.get("gioBatDau")) if is_working else "OFF",
                     clock_value(source.get("gioKetThuc")) if is_working else "",
                     timedelta(minutes=shift_minutes) if is_working else "",
-                    9,
+                    standard_work_hours,
                     timedelta(minutes=recorded_overtime_minutes) if is_working else "",
                     lunch_break_hours,
                     timedelta(minutes=overtime_minutes) if is_working else "",
