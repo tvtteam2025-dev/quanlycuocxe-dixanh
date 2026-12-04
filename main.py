@@ -5419,7 +5419,7 @@ def create_accounting_social_insurance(payload: SocialInsuranceInput, request: R
     if str(user.get("role") or "") not in {"admin", "ke_toan"}:
         raise HTTPException(status_code=403, detail="Chỉ bộ phận Kế toán được khai báo BHXH.")
     code = payload.employeeCode.strip().upper()
-    if any(str(row.get("employeeCode") or "").strip().upper() == code and str(row.get("viewType") or "").strip() == payload.viewType for row in social_insurance_declarations(current_only=True)):
+    if any(str(row.get("employeeCode") or "").strip().upper() == code for row in social_insurance_declarations(current_only=True)):
         raise HTTPException(status_code=409, detail="Nhân viên này đã có khai báo BHXH đang hiệu lực.")
     row = {
         "id": secrets.token_hex(8), "viewType": payload.viewType, "employeeCode": code,
@@ -6157,7 +6157,8 @@ def accounting_payroll_rows(month: str, view_type: str) -> dict[str, Any]:
         orders_future = executor.submit(all_order_records) if view_type == "travel" else None
         fuel_future = executor.submit(fuel_standard_rows, month) if view_type == "travel" else None
         deductions_future = executor.submit(active_payroll_deductions, month, view_type)
-        social_insurance_future = executor.submit(social_insurance_declarations, month, view_type)
+        # BHXH follows the employee, regardless of which payroll group they appear in.
+        social_insurance_future = executor.submit(social_insurance_declarations, month)
         notes_future = executor.submit(payroll_notes_map, month, view_type)
         holidays_future = executor.submit(active_payroll_holidays, month)
         staff_positions_future = executor.submit(company_staff_positions) if view_type == "cargo" else None
