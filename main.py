@@ -133,6 +133,8 @@ PAYROLL_REMITTANCE_SHEET_NAME = os.getenv("PAYROLL_REMITTANCE_SHEET_NAME", "CHUY
 PAYROLL_REMITTANCE_HEADERS = ["month", "viewType", "employeeCode", "status", "transferredBy", "transferredAt"]
 PAYROLL_DEDUCTIONS_SHEET_NAME = os.getenv("PAYROLL_DEDUCTIONS_SHEET_NAME", "KHAU_TRU_LUONG")
 PAYROLL_DEDUCTION_HEADERS = ["id", "month", "viewType", "employeeCode", "employeeName", "deductionType", "amount", "note", "createdBy", "createdAt", "updatedBy", "updatedAt", "status"]
+SOCIAL_INSURANCE_SHEET_NAME = os.getenv("SOCIAL_INSURANCE_SHEET_NAME", "KHAI_BAO_KHAU_TRU_BHXH")
+SOCIAL_INSURANCE_HEADERS = ["id", "viewType", "employeeCode", "employeeName", "effectiveMonth", "amount", "note", "createdBy", "createdAt", "endedMonth", "endedBy", "endedAt", "status"]
 FUEL_RECORDS_SHEET_NAME = os.getenv("FUEL_RECORDS_SHEET_NAME", "DO_XANG_LAI_XE_TRAVEL")
 FUEL_RECORD_HEADERS = ["id", "ngay", "employeeCode", "employeeName", "bienKiemSoat", "loaiNhienLieu", "soLit", "donGiaLit", "thanhTien", "soKmTaplo", "soKmDaChay", "createdBy", "createdAt", "updatedBy", "updatedAt", "status"]
 CAR_WASH_SHEET_NAME = os.getenv("CAR_WASH_SHEET_NAME", "RUA_XE_TRAVEL")
@@ -945,6 +947,8 @@ def request_path_allowed_for_role(request: Request, user: dict[str, Any]) -> boo
         return role in {"admin", "ke_toan"}
     if path.startswith("/api/accounting/payroll-deductions") and method in {"GET", "POST", "PUT", "DELETE"}:
         return role in {"admin", "ke_toan"}
+    if path.startswith("/api/accounting/social-insurance") and method in {"GET", "POST", "DELETE"}:
+        return role in {"admin", "ke_toan"}
     if path.startswith("/api/accounting/deduction-types") and method in {"GET", "POST", "PUT", "DELETE"}:
         return role in {"admin", "ke_toan"}
     if path.startswith("/api/accounting/payroll-notes") and method in {"GET", "PUT"}:
@@ -1307,6 +1311,15 @@ class PayrollDeductionInput(BaseModel):
     employeeCode: str = Field(min_length=1, max_length=30)
     employeeName: str = Field(default="", max_length=150)
     deductionType: str = Field(min_length=1, max_length=100)
+    amount: float = Field(gt=0)
+    note: str = Field(default="", max_length=500)
+
+
+class SocialInsuranceInput(BaseModel):
+    viewType: str = Field(pattern="^(travel|cargo)$")
+    employeeCode: str = Field(min_length=1, max_length=30)
+    employeeName: str = Field(default="", max_length=150)
+    effectiveMonth: str = Field(pattern=r"^\d{4}-\d{2}$")
     amount: float = Field(gt=0)
     note: str = Field(default="", max_length=500)
 
@@ -1794,6 +1807,7 @@ def get_worksheet(sheet_name: str, headers: list[str]) -> Any:
             ALLOWANCE_TYPES_SHEET_NAME,
             DEDUCTION_TYPES_SHEET_NAME,
             PAYROLL_DEDUCTIONS_SHEET_NAME,
+            SOCIAL_INSURANCE_SHEET_NAME,
             PAYROLL_NOTES_SHEET_NAME,
             PAYROLL_HOLIDAYS_SHEET_NAME,
             CAR_WASH_SHEET_NAME,
@@ -1826,6 +1840,7 @@ def worksheet_cache_ttl_seconds(key: str) -> int:
         DRIVER_AREAS_SHEET_NAME,
         DEDUCTION_TYPES_SHEET_NAME,
         PAYROLL_DEDUCTIONS_SHEET_NAME,
+        SOCIAL_INSURANCE_SHEET_NAME,
         PAYROLL_NOTES_SHEET_NAME,
         PAYROLL_HOLIDAYS_SHEET_NAME,
         CAR_WASH_SHEET_NAME,
@@ -2263,6 +2278,10 @@ def payroll_deductions_worksheet() -> Any:
     return get_worksheet(PAYROLL_DEDUCTIONS_SHEET_NAME, PAYROLL_DEDUCTION_HEADERS)
 
 
+def social_insurance_worksheet() -> Any:
+    return get_worksheet(SOCIAL_INSURANCE_SHEET_NAME, SOCIAL_INSURANCE_HEADERS)
+
+
 def payroll_notes_worksheet() -> Any:
     return get_worksheet(PAYROLL_NOTES_SHEET_NAME, PAYROLL_NOTE_HEADERS)
 
@@ -2349,6 +2368,25 @@ def active_payroll_deductions(month: str = "", view_type: str = "") -> list[dict
         if item_id:
             latest[item_id] = row
     return [row for row in latest.values() if normalize_text(row.get("status")) not in {"da xoa", "deleted", "inactive"}]
+
+
+def social_insurance_declarations(month: str = "", view_type: str = "", current_only: bool = False) -> list[dict[str, Any]]:
+    rows = worksheet_records(social_insurance_worksheet(), SOCIAL_INSURANCE_HEADERS)
+    result = []
+    for row in rows:
+        status = normalize_text(row.get("status") or "active")
+        if status not in {"active", "ended"}:
+            continue
+        if view_type and str(row.get("viewType") or "").strip().lower() != view_type:
+            continue
+        effective_month = str(row.get("effectiveMonth") or "").strip()
+        ended_month = str(row.get("endedMonth") or "").strip()
+        if current_only and status != "active":
+            continue
+        if month and (effective_month > month or (ended_month and month >= ended_month)):
+            continue
+        result.append(row)
+    return result
 
 
 def fuel_records_worksheet() -> Any:
@@ -5363,6 +5401,59 @@ def _payroll_deduction_driver_name(employee_code: str, supplied_name: str = "") 
     return supplied or code
 
 
+@app.get("/api/accounting/social-insurance")
+def list_accounting_social_insurance(request: Request) -> dict[str, Any]:
+    user = current_user(request)
+    if str(user.get("role") or "") not in {"admin", "ke_toan"}:
+        raise HTTPException(status_code=403, detail="Chỉ bộ phận Kế toán được quản lý khai báo BHXH.")
+    rows = social_insurance_declarations(current_only=True)
+    rows.sort(key=lambda row: (normalize_text(row.get("employeeName")), str(row.get("effectiveMonth") or "")))
+    for row in rows:
+        row["amount"] = round(float(row.get("amount") or 0))
+    return {"sheetName": SOCIAL_INSURANCE_SHEET_NAME, "rows": rows, "fetchedAt": now_iso()}
+
+
+@app.post("/api/accounting/social-insurance")
+def create_accounting_social_insurance(payload: SocialInsuranceInput, request: Request) -> dict[str, Any]:
+    user = current_user(request)
+    if str(user.get("role") or "") not in {"admin", "ke_toan"}:
+        raise HTTPException(status_code=403, detail="Chỉ bộ phận Kế toán được khai báo BHXH.")
+    code = payload.employeeCode.strip().upper()
+    if any(str(row.get("employeeCode") or "").strip().upper() == code and str(row.get("viewType") or "").strip() == payload.viewType for row in social_insurance_declarations(current_only=True)):
+        raise HTTPException(status_code=409, detail="Nhân viên này đã có khai báo BHXH đang hiệu lực.")
+    row = {
+        "id": secrets.token_hex(8), "viewType": payload.viewType, "employeeCode": code,
+        "employeeName": _payroll_deduction_driver_name(code, payload.employeeName),
+        "effectiveMonth": payload.effectiveMonth, "amount": round(payload.amount), "note": payload.note.strip(),
+        "createdBy": current_user_display_name(request), "createdAt": now_iso(),
+        "endedMonth": "", "endedBy": "", "endedAt": "", "status": "active",
+    }
+    worksheet = social_insurance_worksheet()
+    append_worksheet_row(worksheet, [row.get(header, "") for header in SOCIAL_INSURANCE_HEADERS])
+    invalidate_worksheet_cache(worksheet)
+    log_action(request, "create_social_insurance", "payroll", row["id"], after=row)
+    return {"ok": True, "row": row}
+
+
+@app.delete("/api/accounting/social-insurance/{declaration_id}")
+def delete_accounting_social_insurance(declaration_id: str, request: Request) -> dict[str, Any]:
+    user = current_user(request)
+    if str(user.get("role") or "") not in {"admin", "ke_toan"}:
+        raise HTTPException(status_code=403, detail="Chỉ bộ phận Kế toán được dừng khai báo BHXH.")
+    worksheet = social_insurance_worksheet()
+    row_number = find_row_by_id(worksheet, declaration_id)
+    if row_number is None:
+        raise HTTPException(status_code=404, detail="Không tìm thấy khai báo BHXH.")
+    existing = row_by_id(worksheet_records(worksheet, SOCIAL_INSURANCE_HEADERS, force_refresh=True), declaration_id) or {}
+    if normalize_text(existing.get("status") or "active") != "active":
+        raise HTTPException(status_code=409, detail="Khai báo BHXH đã ngừng hiệu lực.")
+    ended = {**existing, "endedMonth": datetime.now().strftime("%Y-%m"), "endedBy": current_user_display_name(request), "endedAt": now_iso(), "status": "ended"}
+    update_row_by_headers(worksheet, row_number, SOCIAL_INSURANCE_HEADERS, ended)
+    invalidate_worksheet_cache(worksheet)
+    log_action(request, "end_social_insurance", "payroll", declaration_id, before=existing, after=ended)
+    return {"ok": True, "row": ended}
+
+
 @app.post("/api/accounting/payroll-deductions")
 def create_accounting_payroll_deduction(payload: PayrollDeductionInput, request: Request) -> dict[str, Any]:
     user = current_user(request)
@@ -6055,7 +6146,7 @@ def accounting_payroll_rows(month: str, view_type: str) -> dict[str, Any]:
     # Các nguồn dưới đây độc lập với nhau nhưng trước đây bị đọc tuần tự. Khi
     # cache vừa hết hạn, độ trễ vì vậy bằng tổng thời gian của nhiều tab Google.
     # Đọc song song giúp lần mở đầu tiên chỉ phải chờ tab chậm nhất.
-    with ThreadPoolExecutor(max_workers=9, thread_name_prefix="payroll-read") as executor:
+    with ThreadPoolExecutor(max_workers=10, thread_name_prefix="payroll-read") as executor:
         roster_future = executor.submit(roster_rows)
         overrides_future = executor.submit(
             lambda: worksheet_records(attendance_overrides_worksheet(), ATTENDANCE_OVERRIDE_HEADERS)
@@ -6066,6 +6157,7 @@ def accounting_payroll_rows(month: str, view_type: str) -> dict[str, Any]:
         orders_future = executor.submit(all_order_records) if view_type == "travel" else None
         fuel_future = executor.submit(fuel_standard_rows, month) if view_type == "travel" else None
         deductions_future = executor.submit(active_payroll_deductions, month, view_type)
+        social_insurance_future = executor.submit(social_insurance_declarations, month, view_type)
         notes_future = executor.submit(payroll_notes_map, month, view_type)
         holidays_future = executor.submit(active_payroll_holidays, month)
         staff_positions_future = executor.submit(company_staff_positions) if view_type == "cargo" else None
@@ -6076,6 +6168,7 @@ def accounting_payroll_rows(month: str, view_type: str) -> dict[str, Any]:
         order_sources = orders_future.result() if orders_future else []
         fuel_payload = fuel_future.result() if fuel_future else {"rows": []}
         deduction_sources = deductions_future.result()
+        social_insurance_sources = social_insurance_future.result()
         payroll_notes = notes_future.result()
         holiday_sources = holidays_future.result()
         staff_positions = staff_positions_future.result() if staff_positions_future else {}
@@ -6175,6 +6268,18 @@ def accounting_payroll_rows(month: str, view_type: str) -> dict[str, Any]:
             "type": str(deduction.get("deductionType") or "Khoản trừ"),
             "amount": round(float(deduction.get("amount") or 0)),
             "note": str(deduction.get("note") or ""),
+        })
+    for declaration in social_insurance_sources:
+        code = str(declaration.get("employeeCode") or "").strip().upper()
+        amount = round(float(declaration.get("amount") or 0))
+        if not code or amount <= 0:
+            continue
+        deductions_by_driver.setdefault(code, []).append({
+            "id": f"bhxh-{declaration.get('id')}-{month}",
+            "type": "BHXH",
+            "amount": amount,
+            "note": str(declaration.get("note") or "Khấu trừ BHXH định kỳ"),
+            "recurring": True,
         })
     for code, driver in sorted(drivers.items(), key=lambda item: normalize_text(item[1]["employeeName"])):
         salary_candidates = [
