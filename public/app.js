@@ -1661,6 +1661,21 @@ function topGroups(rows, keyGetter, valueGetter, limit = 4) {
   return [...groups.values()].sort((a, b) => b.value - a.value || b.count - a.count).slice(0, limit);
 }
 
+const dashboardBookingRegions = ["SÀI GÒN", "VŨNG TÀU", "BIÊN HÒA", "PHÚ QUỐC", "TÂY NINH", "TỈNH KHÁC"];
+
+function bookingRegionGroups(rows) {
+  const groups = dashboardBookingRegions.map((label) => ({ label, count: 0, value: 0 }));
+  const groupsByKey = new Map(groups.map((group) => [normalize(group.label), group]));
+  rows.forEach((row) => {
+    const selectedRegion = normalize(row.khuVucDatXe);
+    const group = groupsByKey.get(selectedRegion);
+    if (!group) return;
+    group.count += 1;
+    group.value += Number(orderRevenueAmount(row) || 0);
+  });
+  return groups;
+}
+
 function renderMoneyStack(container, rows) {
   if (!container) return;
   container.innerHTML = rows
@@ -1801,7 +1816,7 @@ function renderDashboard() {
   });
   const monthRevenue = sumBy(monthOrders, orderRevenueAmount);
   const topSources = topGroups(monthOrders, customerSourceForOrder, orderRevenueAmount);
-  const topRegions = topGroups(monthOrders, (order) => order.khuVucDatXe, orderRevenueAmount);
+  const topRegions = bookingRegionGroups(monthOrders);
 
   if (els.dashboardDateFilter && els.dashboardDateFilter.value !== selectedKey) els.dashboardDateFilter.value = selectedKey;
   if (els.dashboardTodayLabel) els.dashboardTodayLabel.textContent = formatDate(selectedKey);
