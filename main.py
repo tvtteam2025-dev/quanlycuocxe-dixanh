@@ -947,7 +947,7 @@ def request_path_allowed_for_role(request: Request, user: dict[str, Any]) -> boo
         return role in {"admin", "ke_toan"}
     if path.startswith("/api/accounting/payroll-deductions") and method in {"GET", "POST", "PUT", "DELETE"}:
         return role in {"admin", "ke_toan"}
-    if path.startswith("/api/accounting/social-insurance") and method in {"GET", "POST", "DELETE"}:
+    if path.startswith("/api/accounting/social-insurance") and method in {"GET", "POST", "PUT", "DELETE"}:
         return role in {"admin", "ke_toan"}
     if path.startswith("/api/accounting/deduction-types") and method in {"GET", "POST", "PUT", "DELETE"}:
         return role in {"admin", "ke_toan"}
@@ -5433,6 +5433,40 @@ def create_accounting_social_insurance(payload: SocialInsuranceInput, request: R
     invalidate_worksheet_cache(worksheet)
     log_action(request, "create_social_insurance", "payroll", row["id"], after=row)
     return {"ok": True, "row": row}
+
+
+@app.put("/api/accounting/social-insurance/{declaration_id}")
+def update_accounting_social_insurance(declaration_id: str, payload: SocialInsuranceInput, request: Request) -> dict[str, Any]:
+    user = current_user(request)
+    if str(user.get("role") or "") not in {"admin", "ke_toan"}:
+        raise HTTPException(status_code=403, detail="Chỉ bộ phận Kế toán được sửa khai báo BHXH.")
+    worksheet = social_insurance_worksheet()
+    row_number = find_row_by_id(worksheet, declaration_id)
+    if row_number is None:
+        raise HTTPException(status_code=404, detail="Không tìm thấy khai báo BHXH.")
+    existing = row_by_id(worksheet_records(worksheet, SOCIAL_INSURANCE_HEADERS, force_refresh=True), declaration_id) or {}
+    if normalize_text(existing.get("status") or "active") != "active":
+        raise HTTPException(status_code=409, detail="Khai báo BHXH đã ngừng hiệu lực, không thể chỉnh sửa.")
+    code = payload.employeeCode.strip().upper()
+    if any(
+        str(row.get("id") or "") != declaration_id
+        and str(row.get("employeeCode") or "").strip().upper() == code
+        for row in social_insurance_declarations(current_only=True)
+    ):
+        raise HTTPException(status_code=409, detail="Nhân viên này đã có khai báo BHXH đang hiệu lực.")
+    updated = {
+        **existing,
+        "viewType": payload.viewType,
+        "employeeCode": code,
+        "employeeName": _payroll_deduction_driver_name(code, payload.employeeName),
+        "effectiveMonth": payload.effectiveMonth,
+        "amount": round(payload.amount),
+        "note": payload.note.strip(),
+    }
+    update_row_by_headers(worksheet, row_number, SOCIAL_INSURANCE_HEADERS, updated)
+    invalidate_worksheet_cache(worksheet)
+    log_action(request, "update_social_insurance", "payroll", declaration_id, before=existing, after=updated)
+    return {"ok": True, "row": updated}
 
 
 @app.delete("/api/accounting/social-insurance/{declaration_id}")
