@@ -6194,8 +6194,10 @@ def accounting_payroll_rows(month: str, view_type: str) -> dict[str, Any]:
         orders_future = executor.submit(all_order_records) if view_type == "travel" else None
         fuel_future = executor.submit(fuel_standard_rows, month) if view_type == "travel" else None
         deductions_future = executor.submit(active_payroll_deductions, month, view_type)
-        # BHXH follows the employee, regardless of which payroll group they appear in.
-        social_insurance_future = executor.submit(social_insurance_declarations, month)
+        # Load the full declaration history. Active declarations are applied
+        # below; ended declarations are retained only to suppress legacy
+        # manually-entered BHXH rows for the same employee.
+        social_insurance_future = executor.submit(social_insurance_declarations)
         notes_future = executor.submit(payroll_notes_map, month, view_type)
         holidays_future = executor.submit(active_payroll_holidays, month)
         staff_positions_future = executor.submit(company_staff_positions) if view_type == "cargo" else None
@@ -6206,7 +6208,12 @@ def accounting_payroll_rows(month: str, view_type: str) -> dict[str, Any]:
         order_sources = orders_future.result() if orders_future else []
         fuel_payload = fuel_future.result() if fuel_future else {"rows": []}
         deduction_sources = deductions_future.result()
-        social_insurance_sources = social_insurance_future.result()
+        social_insurance_history = social_insurance_future.result()
+        social_insurance_sources = [
+            declaration for declaration in social_insurance_history
+            if normalize_text(declaration.get("status") or "active") == "active"
+            and str(declaration.get("effectiveMonth") or "") <= month
+        ]
         payroll_notes = notes_future.result()
         holiday_sources = holidays_future.result()
         staff_positions = staff_positions_future.result() if staff_positions_future else {}
@@ -6297,10 +6304,10 @@ def accounting_payroll_rows(month: str, view_type: str) -> dict[str, Any]:
     bonus_amount = 1_000_000 if view_type == "cargo" else 500_000
     fuel_by_driver = {row["employeeCode"]: row for row in fuel_payload["rows"]} if view_type == "travel" else {}
     deductions_by_driver: dict[str, list[dict[str, Any]]] = {}
-    recurring_social_insurance_codes = {
+    declared_social_insurance_codes = {
         str(declaration.get("employeeCode") or "").strip().upper()
-        for declaration in social_insurance_sources
-        if float(declaration.get("amount") or 0) > 0
+        for declaration in social_insurance_history
+        if str(declaration.get("employeeCode") or "").strip()
     }
     for deduction in deduction_sources:
         code = str(deduction.get("employeeCode") or "").strip().upper()
@@ -6309,7 +6316,7 @@ def accounting_payroll_rows(month: str, view_type: str) -> dict[str, Any]:
         # A recurring declaration is the single source of truth for BHXH.
         # Ignore an older manually-entered BHXH row for the same payroll month
         # so the amount is not charged twice.
-        if code in recurring_social_insurance_codes and normalize_text(deduction.get("deductionType")) == "bhxh":
+        if code in declared_social_insurance_codes and normalize_text(deduction.get("deductionType")) == "bhxh":
             continue
         deductions_by_driver.setdefault(code, []).append({
             "id": str(deduction.get("id") or ""),
