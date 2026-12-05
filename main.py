@@ -6247,7 +6247,11 @@ def accounting_payroll_rows(month: str, view_type: str) -> dict[str, Any]:
             continue
         code = code_match.group(1).upper()
         name = re.sub(r"\s*-\s*[A-Za-z]{2}\d+\s*$", "", driver_text).strip() or code
-        drivers[code] = {"employeeCode": code, "employeeName": name}
+        drivers[code] = {
+            "employeeCode": code,
+            "employeeName": name,
+            "vehicleType": str(source.get("loai_xe") or source.get("loaiXe") or "").strip(),
+        }
         key = f"{code}:{event_date.day}"
         status = normalize_text(source.get("trangThaiLenXuongCa"))
         if view_type == "cargo" and cargo_holiday_bonus_eligible(source.get("trangThaiLenXuongCa"), event_date, holidays_by_date):
@@ -7305,7 +7309,7 @@ def export_accounting_payroll(request: Request, month: str = "", viewType: str =
             if deduction_type not in deduction_types:
                 deduction_types.append(deduction_type)
     deduction_types = order_deduction_types(deduction_types)
-    headers = ["STT", "Mã NV", "Họ và tên", "Công chuẩn", "Công thực tế", "Lương cơ bản", *allowance_types, "Tổng phụ cấp"]
+    headers = ["STT", "Mã NV", "Họ và tên", "Loại xe", "Công chuẩn", "Công thực tế", "Lương cơ bản", *allowance_types, "Tổng phụ cấp"]
     if viewType == "travel":
         headers += ["Lương cơ bản theo ngày công thường"]
     else:
@@ -7338,7 +7342,7 @@ def export_accounting_payroll(request: Request, month: str = "", viewType: str =
         for item in row_allowances:
             allowance_type = canonical_allowance_type(item.get("type"))
             allowance_by_type[allowance_type] = allowance_by_type.get(allowance_type, 0) + round(float(item.get("amount") or 0))
-        values = [index, row["employeeCode"], row["employeeName"], row["requiredDays"], row["workDays"], row["baseSalary"]]
+        values = [index, row["employeeCode"], row["employeeName"], row.get("vehicleType", ""), row["requiredDays"], row["workDays"], row["baseSalary"]]
         values += [allowance_by_type.get(allowance_type, 0) for allowance_type in allowance_types]
         deduction_by_type = {}
         for item in row.get("deductions") or []:
