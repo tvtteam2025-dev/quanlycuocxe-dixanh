@@ -5391,13 +5391,15 @@ def delete_accounting_deduction_type(item_id: str, request: Request) -> dict[str
 def _payroll_deduction_driver_name(employee_code: str, supplied_name: str = "") -> str:
     code = str(employee_code or "").strip().upper()
     supplied = str(supplied_name or "").strip()
-    for driver in travel_fuel_drivers():
-        if str(driver.get("employeeCode") or "").strip().upper() == code:
-            return str(driver.get("employeeName") or supplied or code).strip()
+    # DANH_SACH_LEN_CA is the current employee source; older salary/fuel
+    # declarations may still contain a misspelled historical name.
     for source in roster_rows():
         text = str(source.get("hoTenMSNVLaiXe") or "").strip()
         if re.search(rf"-\s*{re.escape(code)}\s*$", text, re.IGNORECASE):
             return re.sub(r"\s*-\s*[A-Za-z]{2}\d+\s*$", "", text).strip() or supplied or code
+    for driver in travel_fuel_drivers():
+        if str(driver.get("employeeCode") or "").strip().upper() == code:
+            return str(driver.get("employeeName") or supplied or code).strip()
     return supplied or code
 
 
@@ -5409,6 +5411,7 @@ def list_accounting_social_insurance(request: Request) -> dict[str, Any]:
     rows = social_insurance_declarations(current_only=True)
     rows.sort(key=lambda row: (normalize_text(row.get("employeeName")), str(row.get("effectiveMonth") or "")))
     for row in rows:
+        row["employeeName"] = _payroll_deduction_driver_name(row.get("employeeCode"), row.get("employeeName"))
         row["amount"] = round(float(row.get("amount") or 0))
     return {"sheetName": SOCIAL_INSURANCE_SHEET_NAME, "rows": rows, "fetchedAt": now_iso()}
 
@@ -6294,9 +6297,19 @@ def accounting_payroll_rows(month: str, view_type: str) -> dict[str, Any]:
     bonus_amount = 1_000_000 if view_type == "cargo" else 500_000
     fuel_by_driver = {row["employeeCode"]: row for row in fuel_payload["rows"]} if view_type == "travel" else {}
     deductions_by_driver: dict[str, list[dict[str, Any]]] = {}
+    recurring_social_insurance_codes = {
+        str(declaration.get("employeeCode") or "").strip().upper()
+        for declaration in social_insurance_sources
+        if float(declaration.get("amount") or 0) > 0
+    }
     for deduction in deduction_sources:
         code = str(deduction.get("employeeCode") or "").strip().upper()
         if not code:
+            continue
+        # A recurring declaration is the single source of truth for BHXH.
+        # Ignore an older manually-entered BHXH row for the same payroll month
+        # so the amount is not charged twice.
+        if code in recurring_social_insurance_codes and normalize_text(deduction.get("deductionType")) == "bhxh":
             continue
         deductions_by_driver.setdefault(code, []).append({
             "id": str(deduction.get("id") or ""),
