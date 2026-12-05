@@ -6231,6 +6231,7 @@ def accounting_payroll_rows(month: str, view_type: str) -> dict[str, Any]:
     events: dict[str, str] = {}
     overtime_events: dict[str, dict[str, Any]] = {}
     holiday_bonus_eligible_keys: set[str] = set()
+    electric_workday_keys: set[str] = set()
     for source in roster_sources:
         try:
             event_date = parse_roster_date(source.get("thoiGianTao"))
@@ -6262,10 +6263,14 @@ def accounting_payroll_rows(month: str, view_type: str) -> dict[str, Any]:
             travel_mark = travel_roster_mark(source.get("trangThaiLenXuongCa"))
             if travel_mark == "X" or key not in events:
                 events[key] = travel_mark
+            shift_mark = travel_mark
         else:
             cargo_mark = cargo_roster_mark(source.get("trangThaiLenXuongCa"), event_date, holidays_by_date)
             if cargo_mark == "X" or key not in events:
                 events[key] = cargo_mark
+            shift_mark = cargo_mark
+        if shift_mark == "X" and normalize_text(source.get("loai_xe") or source.get("loaiXe")) == "xe dien":
+            electric_workday_keys.add(key)
 
     overrides: dict[str, str] = {}
     for source in override_sources:
@@ -6382,13 +6387,18 @@ def accounting_payroll_rows(month: str, view_type: str) -> dict[str, Any]:
                     recorded_overtime_minutes += recorded_daily_overtime_minutes
                     overtime_minutes += daily_overtime_minutes
         base_salary = round(float(salary.get("baseSalary") or 0))
-        total_allowance = sum(item["amount"] for item in allowances)
+        fixed_total_allowance = sum(item["amount"] for item in allowances)
+        electric_work_days = sum(1 for day in range(1, day_count + 1) if f"{code}:{day}" in electric_workday_keys)
+        electric_charging_allowance = round(500_000 / required_days * electric_work_days) if required_days > 0 else 0
+        if electric_charging_allowance > 0:
+            allowances = merge_allowances([*allowances, {"type": "Phụ cấp sạc điện", "amount": electric_charging_allowance}])
+        total_allowance = fixed_total_allowance + electric_charging_allowance
         overtime_pay = round(overtime_minutes / 60 * 30_000) if view_type == "cargo" else 0
         remaining_leave_days, extra_workday_bonus = cargo_extra_workday_bonus(
             work_days,
             required_days,
             base_salary,
-            total_allowance,
+            fixed_total_allowance,
         ) if view_type == "cargo" else (0, 0)
         position = staff_positions.get(code, "")
         attendance_bonus_rate_value = attendance_bonus_rate(view_type, position)
@@ -6402,7 +6412,7 @@ def accounting_payroll_rows(month: str, view_type: str) -> dict[str, Any]:
         holiday_bonus_per_day = payroll_holiday_bonus_per_day(
             view_type,
             base_salary,
-            total_allowance,
+            fixed_total_allowance,
             required_days,
         )
         holiday_work_days = len(holiday_details)
@@ -6417,7 +6427,7 @@ def accounting_payroll_rows(month: str, view_type: str) -> dict[str, Any]:
         deductions = deductions_by_driver.get(code, [])
         total_deduction = sum(item["amount"] for item in deductions)
         regular_workday_salary = (
-            round((base_salary + total_allowance) / required_days * work_days)
+            round((base_salary + fixed_total_allowance) / required_days * work_days) + electric_charging_allowance
             if required_days > 0
             else 0
         )
