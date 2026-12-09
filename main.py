@@ -1,6 +1,7 @@
 import csv
 import base64
 import copy
+import functools
 import hashlib
 import json
 import math
@@ -24,6 +25,7 @@ from urllib.request import Request as UrlRequest, urlopen
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
@@ -45,6 +47,7 @@ PUBLIC_DIR = BASE_DIR / "public"
 DATA_DIR = Path(os.getenv("APP_DATA_DIR", str(BASE_DIR / "data")))
 NOTIFICATION_DB_PATH = Path(os.getenv("NOTIFICATION_DB_PATH", str(DATA_DIR / "notifications.db")))
 N8N_WEBHOOK_SECRET = os.getenv("N8N_WEBHOOK_SECRET", "").strip()
+CONTRACT_PRICING_SYNC_TOKEN = os.getenv("CONTRACT_PRICING_SYNC_TOKEN", "").strip()
 NOTIFICATION_RETENTION_DAYS = max(30, _env_int("NOTIFICATION_RETENTION_DAYS", 180))
 _NOTIFICATION_DB_LOCK = threading.RLock()
 _NOTIFICATION_DB_READY = False
@@ -65,6 +68,10 @@ _INCIDENT_SPREADSHEET: Any | None = None
 _LEGACY_SPREADSHEET: Any | None = None
 _WORKSHEET_CACHE: dict[str, Any] = {}
 _HEADER_CHECKED_SHEETS: set[str] = set()
+_MIGRATED_SHEETS: set[str] = set()
+_INCIDENT_WS_CACHE: dict[str, Any] = {}
+_INCIDENT_VALUES_CACHE: dict[str, dict[str, Any]] = {}
+_INCIDENT_CACHE_LOCK = threading.RLock()
 SHEET_VALUES_CACHE_TTL_SECONDS = max(30, _env_int("SHEET_VALUES_CACHE_TTL_SECONDS", 300))
 LIVE_SHEET_VALUES_CACHE_TTL_SECONDS = max(15, _env_int("LIVE_SHEET_VALUES_CACHE_TTL_SECONDS", 60))
 PUBLIC_SHEET_CACHE_TTL_SECONDS = max(15, _env_int("PUBLIC_SHEET_CACHE_TTL_SECONDS", 60))
@@ -160,6 +167,8 @@ PAYROLL_NOTES_SHEET_NAME = os.getenv("PAYROLL_NOTES_SHEET_NAME", "GHI_CHU_BANG_L
 PAYROLL_NOTE_HEADERS = ["id", "month", "viewType", "employeeCode", "note", "updatedBy", "updatedAt", "status"]
 PAYROLL_HOLIDAYS_SHEET_NAME = os.getenv("PAYROLL_HOLIDAYS_SHEET_NAME", "NGAY_LE_TINH_LUONG")
 PAYROLL_HOLIDAY_HEADERS = ["id", "date", "name", "status", "updatedBy", "updatedAt"]
+DILIGENCE_DAYS_SHEET_NAME = os.getenv("DILIGENCE_DAYS_SHEET_NAME", "NGAY_CONG_CHUYEN_CAN")
+DILIGENCE_DAY_HEADERS = ["id", "month", "viewType", "employeeCode", "employeeName", "days", "note", "createdBy", "createdAt", "updatedBy", "updatedAt", "status"]
 
 ROLE_LABELS = {
     "admin": "Admin",
@@ -233,6 +242,7 @@ ROLE_PERMISSIONS = {
             "fuel",
             "driverSalaries",
             "payroll",
+            "diligenceDays",
             "invoiceOrders",
             "debtOrders",
             "commissionOrders",
@@ -708,6 +718,7 @@ INVOICE_GROUP_HEADERS = [
 ]
 
 app = FastAPI(title="Di Xanh Order Manager")
+app.add_middleware(GZipMiddleware, minimum_size=1000, compresslevel=5)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -955,6 +966,8 @@ def request_path_allowed_for_role(request: Request, user: dict[str, Any]) -> boo
         return role in {"admin", "ke_toan"}
     if path.startswith("/api/accounting/payroll-holidays") and method in {"GET", "POST", "DELETE"}:
         return role in {"admin", "ke_toan"}
+    if path.startswith("/api/accounting/diligence-days") and method in {"GET", "POST", "PUT", "DELETE"}:
+        return role in {"admin", "ke_toan"}
     if path.startswith("/api/cskh-shift-reports"):
         if method == "GET":
             return "cskhShiftReports" in user_permissions(role, user.get("extraPermissions")).get("views", [])
@@ -1048,6 +1061,13 @@ def require_accounting_managed_user(request: Request, user: dict[str, Any]) -> N
 async def public_demo_auth(request: Request, call_next):
     path = request.url.path
     if not path.startswith("/api/"):
+        return await call_next(request)
+    if path == "/api/internal/contract-pricing":
+        provided_token = request.headers.get("x-contract-pricing-sync-token", "")
+        if not CONTRACT_PRICING_SYNC_TOKEN or not secrets.compare_digest(
+            provided_token, CONTRACT_PRICING_SYNC_TOKEN
+        ):
+            return JSONResponse({"detail": "Không được phép truy cập cấu hình giá."}, status_code=403)
         return await call_next(request)
     if path in {
         "/api/login",
@@ -1340,6 +1360,15 @@ class PayrollHolidayInput(BaseModel):
     name: str = Field(default="Ngày lễ", min_length=1, max_length=150)
 
 
+class DiligenceDayInput(BaseModel):
+    month: str = Field(pattern=r"^\d{4}-\d{2}$")
+    viewType: str = Field(pattern="^(travel|cargo)$")
+    employeeCode: str = Field(min_length=1, max_length=30)
+    employeeName: str = Field(default="", max_length=150)
+    days: float = Field(gt=0, le=31)
+    note: str = Field(default="", max_length=500)
+
+
 class FuelRecordInput(BaseModel):
     ngay: str = Field(pattern=r"^\d{4}-\d{2}-\d{2}$")
     employeeCode: str = Field(min_length=1, max_length=30)
@@ -1483,33 +1512,53 @@ OrderInput.model_rebuild()
 def read_public_sheet(sheet_name: str, force_refresh: bool = False) -> list[dict[str, str]]:
     now = time.monotonic()
     with _PUBLIC_SHEET_CACHE_LOCK:
-        cached = copy.deepcopy(_PUBLIC_SHEET_CACHE.get(sheet_name))
+        cached = _PUBLIC_SHEET_CACHE.get(sheet_name)
         refresh_lock = _PUBLIC_SHEET_REFRESH_LOCKS.setdefault(sheet_name, threading.Lock())
-    if not force_refresh and cached and cached.get("expires_at", 0) > now:
-        return copy.deepcopy(cached.get("rows") or [])
+        if not force_refresh and cached and cached.get("expires_at", 0) > now:
+            return [dict(r) for r in (cached.get("rows") or [])]
     with refresh_lock:
         now = time.monotonic()
         with _PUBLIC_SHEET_CACHE_LOCK:
-            refreshed = copy.deepcopy(_PUBLIC_SHEET_CACHE.get(sheet_name))
-        if not force_refresh and refreshed and refreshed.get("expires_at", 0) > now:
-            return copy.deepcopy(refreshed.get("rows") or [])
-        selector = f"sheet={quote(sheet_name)}"
-        url = f"https://docs.google.com/spreadsheets/d/{SHEET_ID}/gviz/tq?tqx=out:csv&{selector}"
-        request = UrlRequest(url, headers={"User-Agent": "DixanhOrderManager/1.0"})
+            refreshed = _PUBLIC_SHEET_CACHE.get(sheet_name)
+            if not force_refresh and refreshed and refreshed.get("expires_at", 0) > now:
+                return [dict(r) for r in (refreshed.get("rows") or [])]
         try:
-            with urlopen(request, timeout=20) as response:
-                csv_text = response.read().decode("utf-8-sig")
-            rows = list(csv.DictReader(StringIO(csv_text)))
+            # Ưu tiên đọc qua Google Sheets API v4 (gspread) để luôn lấy đủ 100% dòng,
+            # KHÔNG bị mất dữ liệu khi có người đang bật Bộ lọc (Filter) trên Google Sheets!
+            ws = _WORKSHEET_CACHE.get(sheet_name)
+            if ws is None:
+                ws = get_spreadsheet().worksheet(sheet_name)
+                _WORKSHEET_CACHE[sheet_name] = ws
+            values = ws.get_all_values()
+            if len(values) < 2:
+                rows: list[dict[str, str]] = []
+            else:
+                headers = [str(h) for h in values[0]]
+                hlen = len(headers)
+                rows = []
+                for raw_row in values[1:]:
+                    rlen = len(raw_row)
+                    padded = raw_row + [""] * (hlen - rlen) if rlen < hlen else raw_row
+                    if any(str(cell).strip() for cell in padded):
+                        rows.append({headers[i]: str(padded[i]) for i in range(hlen)})
         except Exception:
-            if refreshed:
-                return copy.deepcopy(refreshed.get("rows") or [])
-            raise
+            selector = f"sheet={quote(sheet_name)}"
+            url = f"https://docs.google.com/spreadsheets/d/{SHEET_ID}/gviz/tq?tqx=out:csv&{selector}"
+            request = UrlRequest(url, headers={"User-Agent": "DixanhOrderManager/1.0"})
+            try:
+                with urlopen(request, timeout=20) as response:
+                    csv_text = response.read().decode("utf-8-sig")
+                rows = list(csv.DictReader(StringIO(csv_text)))
+            except Exception:
+                if refreshed:
+                    return [dict(r) for r in (refreshed.get("rows") or [])]
+                raise
         with _PUBLIC_SHEET_CACHE_LOCK:
             _PUBLIC_SHEET_CACHE[sheet_name] = {
                 "expires_at": time.monotonic() + PUBLIC_SHEET_CACHE_TTL_SECONDS,
-                "rows": copy.deepcopy(rows),
+                "rows": [dict(r) for r in rows],
             }
-        return rows
+        return [dict(r) for r in rows]
 
 
 def credentials_path() -> Path:
@@ -1556,29 +1605,68 @@ def get_incident_spreadsheet() -> Any:
     return _INCIDENT_SPREADSHEET
 
 
+def _incident_worksheet(sheet_name: str) -> Any:
+    with _INCIDENT_CACHE_LOCK:
+        ws = _INCIDENT_WS_CACHE.get(sheet_name)
+    if ws is None:
+        ws = get_incident_spreadsheet().worksheet(sheet_name)
+        with _INCIDENT_CACHE_LOCK:
+            _INCIDENT_WS_CACHE[sheet_name] = ws
+    return ws
+
+
+def _incident_cached_fetch(cache_key: str, ttl_seconds: int, loader: Any) -> Any:
+    now = time.monotonic()
+    with _INCIDENT_CACHE_LOCK:
+        entry = _INCIDENT_VALUES_CACHE.get(cache_key)
+        if entry and entry["expires_at"] > now:
+            return entry["data"]
+    data = loader()
+    with _INCIDENT_CACHE_LOCK:
+        _INCIDENT_VALUES_CACHE[cache_key] = {"expires_at": time.monotonic() + ttl_seconds, "data": data}
+    return data
+
+
+def invalidate_incident_cache() -> None:
+    with _INCIDENT_CACHE_LOCK:
+        _INCIDENT_VALUES_CACHE.clear()
+
+
 def incident_tracking_worksheet() -> Any:
-    return get_incident_spreadsheet().worksheet(INCIDENT_TRACKING_SHEET_NAME)
+    return _incident_worksheet(INCIDENT_TRACKING_SHEET_NAME)
 
 
 def incident_type_values() -> list[str]:
-    values = get_incident_spreadsheet().worksheet(INCIDENT_DROPDOWN_SHEET_NAME).col_values(19)
-    return [str(value).strip() for value in values[1:] if str(value).strip()]
+    col_vals = _incident_cached_fetch(
+        "dropdown_col19",
+        SHEET_VALUES_CACHE_TTL_SECONDS,
+        lambda: _incident_worksheet(INCIDENT_DROPDOWN_SHEET_NAME).col_values(19),
+    )
+    return [str(value).strip() for value in col_vals[1:] if str(value).strip()]
 
 
 def incident_report_records() -> list[dict[str, Any]]:
-    values = incident_tracking_worksheet().get_all_values()
-    if not values:
-        return []
-    headers = [str(value).strip() for value in values[0]]
-    return [
-        dict(zip(headers, row + [""] * max(0, len(headers) - len(row))))
-        for row in values[1:]
-        if any(str(value).strip() for value in row)
-    ]
+    def _load() -> list[dict[str, Any]]:
+        values = incident_tracking_worksheet().get_all_values()
+        if not values:
+            return []
+        headers = [str(value).strip() for value in values[0]]
+        return [
+            dict(zip(headers, row + [""] * max(0, len(headers) - len(row))))
+            for row in values[1:]
+            if any(str(value).strip() for value in row)
+        ]
+
+    cached_rows = _incident_cached_fetch("tracking_rows", LIVE_SHEET_VALUES_CACHE_TTL_SECONDS, _load)
+    return [dict(r) for r in cached_rows]
 
 
 def incident_reporter_department(user: dict[str, Any], required: bool = True) -> str:
-    values = get_incident_spreadsheet().worksheet(INCIDENT_MAIN_SHEET_NAME).get_all_values()
+    values = _incident_cached_fetch(
+        "main_values",
+        SHEET_VALUES_CACHE_TTL_SECONDS,
+        lambda: _incident_worksheet(INCIDENT_MAIN_SHEET_NAME).get_all_values(),
+    )
     if values:
         normalized_headers = [normalize_text(value).replace(" ", "") for value in values[0]]
 
@@ -1745,8 +1833,10 @@ def get_worksheet(sheet_name: str, headers: list[str]) -> Any:
             return worksheet
         _WORKSHEET_CACHE[sheet_name] = worksheet
 
+    if sheet_name in _HEADER_CHECKED_SHEETS:
+        return worksheet
     current_headers = worksheet.row_values(1)
-    if sheet_name not in _HEADER_CHECKED_SHEETS and current_headers != headers:
+    if current_headers != headers:
         protected_business_sheets = {
             ORDERS_SHEET_NAME,
             SHARED_RIDE_SHEET_NAME,
@@ -1810,6 +1900,7 @@ def get_worksheet(sheet_name: str, headers: list[str]) -> Any:
             SOCIAL_INSURANCE_SHEET_NAME,
             PAYROLL_NOTES_SHEET_NAME,
             PAYROLL_HOLIDAYS_SHEET_NAME,
+            DILIGENCE_DAYS_SHEET_NAME,
             CAR_WASH_SHEET_NAME,
         }
         if managed_sheet and worksheet.col_count < len(headers):
@@ -1854,11 +1945,16 @@ def invalidate_worksheet_cache(worksheet: Any) -> None:
         cached = _SHEET_VALUES_CACHE.get(key)
         if cached:
             cached["expires_at"] = 0.0
+            cached.pop("parsed_records", None)
 
 
 def worksheet_refresh_lock(key: str) -> threading.Lock:
     with _SHEET_VALUES_CACHE_LOCK:
         return _SHEET_REFRESH_LOCKS.setdefault(key, threading.Lock())
+
+
+def _copy_values_matrix(values: list[list[Any]]) -> list[list[Any]]:
+    return [list(row) for row in values]
 
 
 def worksheet_values(worksheet: Any, force_refresh: bool = False) -> list[list[Any]]:
@@ -1867,7 +1963,7 @@ def worksheet_values(worksheet: Any, force_refresh: bool = False) -> list[list[A
     with _SHEET_VALUES_CACHE_LOCK:
         cached = _SHEET_VALUES_CACHE.get(key)
         if not force_refresh and cached and cached["expires_at"] > now:
-            return copy.deepcopy(cached["values"])
+            return _copy_values_matrix(cached["values"])
 
     # Chỉ tuần tự hóa việc đọc cùng một sheet. Không giữ khóa cache chung trong lúc
     # chờ Google, vì một sheet chậm sẽ làm tất cả API khác bị xếp hàng và hết timeout.
@@ -1876,23 +1972,24 @@ def worksheet_values(worksheet: Any, force_refresh: bool = False) -> list[list[A
         with _SHEET_VALUES_CACHE_LOCK:
             cached = _SHEET_VALUES_CACHE.get(key)
             if not force_refresh and cached and cached["expires_at"] > time.monotonic():
-                return copy.deepcopy(cached["values"])
+                return _copy_values_matrix(cached["values"])
         try:
             values = worksheet.get_all_values()
         except Exception as exc:
             # Khi Google tạm chậm, lỗi mạng hoặc giới hạn quota, dữ liệu gần nhất
             # vẫn tốt hơn việc làm toàn bộ màn hình trả lỗi hoặc trắng dữ liệu.
             if cached and is_google_transient_error(exc):
-                return copy.deepcopy(cached["values"])
+                return _copy_values_matrix(cached["values"])
             if is_google_quota_error(exc):
                 raise google_quota_exception() from exc
             raise
         with _SHEET_VALUES_CACHE_LOCK:
             _SHEET_VALUES_CACHE[key] = {
                 "expires_at": time.monotonic() + worksheet_cache_ttl_seconds(key),
-                "values": copy.deepcopy(values),
+                "values": _copy_values_matrix(values),
+                "parsed_records": {},
             }
-        return values
+        return _copy_values_matrix(values)
 
 
 def worksheet_records(
@@ -1900,18 +1997,39 @@ def worksheet_records(
     expected_headers: list[str] | None = None,
     force_refresh: bool = False,
 ) -> list[dict[str, Any]]:
+    key = worksheet_cache_key(worksheet)
+    headers_key = tuple(expected_headers) if expected_headers is not None else None
+    if not force_refresh:
+        now = time.monotonic()
+        with _SHEET_VALUES_CACHE_LOCK:
+            cached = _SHEET_VALUES_CACHE.get(key)
+            if cached and cached["expires_at"] > now:
+                parsed_map = cached.get("parsed_records")
+                if parsed_map is not None and headers_key in parsed_map:
+                    return [dict(r) for r in parsed_map[headers_key]]
+
     values = worksheet_values(worksheet, force_refresh=force_refresh)
     if len(values) < 2:
+        with _SHEET_VALUES_CACHE_LOCK:
+            cached = _SHEET_VALUES_CACHE.get(key)
+            if cached and cached["expires_at"] > time.monotonic():
+                cached.setdefault("parsed_records", {})[headers_key] = []
         return []
     headers = expected_headers or values[0]
+    hlen = len(headers)
     records = []
     for row in values[1:]:
-        padded = row + [""] * max(len(headers) - len(row), 0)
+        rlen = len(row)
+        padded = row + [""] * (hlen - rlen) if rlen < hlen else row
         record = {header: padded[index] for index, header in enumerate(headers)}
         if is_deleted_row(record):
             continue
         if any(str(value).strip() for value in record.values()):
             records.append(record)
+    with _SHEET_VALUES_CACHE_LOCK:
+        cached = _SHEET_VALUES_CACHE.get(key)
+        if cached and cached["expires_at"] > time.monotonic():
+            cached.setdefault("parsed_records", {})[headers_key] = [dict(r) for r in records]
     return records
 
 
@@ -1961,7 +2079,9 @@ def customers_worksheet() -> Any:
 
 def franchise_vehicles_worksheet() -> Any:
     worksheet = get_worksheet(FRANCHISE_VEHICLES_SHEET_NAME, FRANCHISE_VEHICLE_HEADERS)
-    migrate_franchise_vehicle_rows(worksheet)
+    if FRANCHISE_VEHICLES_SHEET_NAME not in _MIGRATED_SHEETS:
+        migrate_franchise_vehicle_rows(worksheet)
+        _MIGRATED_SHEETS.add(FRANCHISE_VEHICLES_SHEET_NAME)
     return worksheet
 
 
@@ -2014,7 +2134,9 @@ def migrate_tour_rows(worksheet: Any) -> None:
 
 def tours_worksheet() -> Any:
     worksheet = get_worksheet(TOURS_SHEET_NAME, TOUR_HEADERS)
-    migrate_tour_rows(worksheet)
+    if TOURS_SHEET_NAME not in _MIGRATED_SHEETS:
+        migrate_tour_rows(worksheet)
+        _MIGRATED_SHEETS.add(TOURS_SHEET_NAME)
     return worksheet
 
 
@@ -2288,6 +2410,42 @@ def payroll_notes_worksheet() -> Any:
 
 def payroll_holidays_worksheet() -> Any:
     return get_worksheet(PAYROLL_HOLIDAYS_SHEET_NAME, PAYROLL_HOLIDAY_HEADERS)
+
+
+def diligence_days_worksheet() -> Any:
+    return get_worksheet(DILIGENCE_DAYS_SHEET_NAME, DILIGENCE_DAY_HEADERS)
+
+
+def _clean_workday_number(value: Any) -> int | float:
+    try:
+        num = round(float(str(value or 0).replace(",", ".")), 2)
+    except (TypeError, ValueError):
+        return 0
+    if num <= 0:
+        return 0
+    return int(num) if num.is_integer() else num
+
+
+def active_diligence_days(month: str = "", view_type: str = "") -> list[dict[str, Any]]:
+    rows: list[dict[str, Any]] = []
+    for row in worksheet_records(diligence_days_worksheet(), DILIGENCE_DAY_HEADERS):
+        if normalize_text(row.get("status") or "active") in {"da xoa", "deleted", "inactive"}:
+            continue
+        row_month = str(row.get("month") or "").strip()
+        row_vt = str(row.get("viewType") or "travel").strip().lower() or "travel"
+        if month and row_month != month:
+            continue
+        if view_type and row_vt != view_type:
+            continue
+        days_val = _clean_workday_number(row.get("days"))
+        if days_val <= 0:
+            continue
+        item = dict(row)
+        item["viewType"] = row_vt
+        item["employeeCode"] = str(row.get("employeeCode") or "").strip().upper()
+        item["days"] = days_val
+        rows.append(item)
+    return rows
 
 
 def active_payroll_holidays(month: str = "") -> list[dict[str, Any]]:
@@ -2885,11 +3043,18 @@ def notification_public_row(row: sqlite3.Row) -> dict[str, Any]:
     }
 
 
-def normalize_text(value: Any) -> str:
-    text = str(value or "").strip().lower()
+@functools.lru_cache(maxsize=32768)
+def _normalize_text_str(raw: str) -> str:
+    text = raw.strip().lower()
     text = unicodedata.normalize("NFD", text)
     text = "".join(char for char in text if unicodedata.category(char) != "Mn")
     return text.replace("đ", "d")
+
+
+def normalize_text(value: Any) -> str:
+    if not value:
+        return ""
+    return _normalize_text_str(str(value))
 
 
 def normalize_phone(value: Any) -> str:
@@ -6037,13 +6202,40 @@ def rounded_payroll_overtime_minutes(raw_value: Any) -> int:
     return (hours + 1) * 60
 
 
-def payroll_clock_minutes(raw_value: Any) -> int | None:
+def parse_payroll_shift_datetime(raw_value: Any) -> datetime | None:
     if isinstance(raw_value, datetime):
-        return raw_value.hour * 60 + raw_value.minute + round(raw_value.second / 60)
+        if raw_value.tzinfo is not None:
+            vietnam_timezone = timezone(timedelta(hours=7))
+            return raw_value.astimezone(vietnam_timezone).replace(tzinfo=None)
+        return raw_value
+    text = str(raw_value or "").strip()
+    if not text:
+        return None
+    for fmt in (
+        "%d/%m/%Y %H:%M:%S",
+        "%d/%m/%Y %H:%M",
+        "%d/%m/%Y %I:%M:%S %p",
+        "%d/%m/%Y %I:%M %p",
+        "%Y-%m-%d %H:%M:%S",
+        "%Y-%m-%d %H:%M",
+        "%Y-%m-%dT%H:%M:%S",
+        "%Y-%m-%dT%H:%M",
+    ):
+        try:
+            return datetime.strptime(text, fmt)
+        except ValueError:
+            continue
+    return parse_existing_datetime(text)
+
+
+def payroll_clock_minutes(raw_value: Any) -> int | None:
+    parsed_dt = parse_payroll_shift_datetime(raw_value)
+    if parsed_dt is not None:
+        return parsed_dt.hour * 60 + parsed_dt.minute + round(parsed_dt.second / 60)
     if isinstance(raw_value, datetime_time):
         return raw_value.hour * 60 + raw_value.minute + round(raw_value.second / 60)
     text = str(raw_value or "").strip()
-    match = re.fullmatch(r"(\d{1,2}):(\d{2})(?::(\d{2}))?", text)
+    match = re.search(r"(?:^|\s|T)(\d{1,2}):(\d{2})(?::(\d{2}))?$", text)
     if not match:
         return None
     hour, minute, second = int(match.group(1)), int(match.group(2)), int(match.group(3) or 0)
@@ -6053,6 +6245,13 @@ def payroll_clock_minutes(raw_value: Any) -> int | None:
 
 
 def cargo_shift_minutes(shift_start: Any, shift_end: Any) -> int:
+    start_dt = parse_payroll_shift_datetime(shift_start)
+    end_dt = parse_payroll_shift_datetime(shift_end)
+    if start_dt is not None and end_dt is not None:
+        diff_minutes = round((end_dt - start_dt).total_seconds() / 60)
+        if diff_minutes < 0:
+            diff_minutes += 24 * 60
+        return max(0, diff_minutes)
     start_minutes = payroll_clock_minutes(shift_start)
     end_minutes = payroll_clock_minutes(shift_end)
     if start_minutes is None or end_minutes is None:
@@ -6126,12 +6325,12 @@ def cargo_holiday_bonus_eligible(status: Any, work_date: datetime, holidays_by_d
 
 
 def cargo_extra_workday_bonus(
-    work_days: int,
+    work_days: int | float,
     required_days: int,
     base_salary: int,
     total_allowance: int,
-) -> tuple[int, int]:
-    remaining_leave_days = min(2, max(0, int(work_days) - int(required_days)))
+) -> tuple[int | float, int]:
+    remaining_leave_days = _clean_workday_number(min(2.0, max(0.0, float(work_days) - float(required_days))))
     if remaining_leave_days <= 0 or required_days <= 0:
         return remaining_leave_days, 0
     bonus = round(
@@ -6200,6 +6399,7 @@ def accounting_payroll_rows(month: str, view_type: str) -> dict[str, Any]:
         social_insurance_future = executor.submit(social_insurance_declarations)
         notes_future = executor.submit(payroll_notes_map, month, view_type)
         holidays_future = executor.submit(active_payroll_holidays, month)
+        diligence_future = executor.submit(active_diligence_days, month, view_type)
         staff_positions_future = executor.submit(company_staff_positions) if view_type == "cargo" else None
 
         roster_sources = roster_future.result()
@@ -6216,6 +6416,7 @@ def accounting_payroll_rows(month: str, view_type: str) -> dict[str, Any]:
         ]
         payroll_notes = notes_future.result()
         holiday_sources = holidays_future.result()
+        diligence_sources = diligence_future.result()
         staff_positions = staff_positions_future.result() if staff_positions_future else {}
 
     holidays_by_date = {
@@ -6228,6 +6429,8 @@ def accounting_payroll_rows(month: str, view_type: str) -> dict[str, Any]:
     }
 
     drivers: dict[str, dict[str, Any]] = {}
+    driver_working_vehicle_types: dict[str, list[tuple[int, str, str]]] = {}
+    driver_any_vehicle_types: dict[str, list[tuple[int, str, str]]] = {}
     events: dict[str, str] = {}
     overtime_events: dict[str, dict[str, Any]] = {}
     holiday_bonus_eligible_keys: set[str] = set()
@@ -6248,10 +6451,11 @@ def accounting_payroll_rows(month: str, view_type: str) -> dict[str, Any]:
             continue
         code = code_match.group(1).upper()
         name = re.sub(r"\s*-\s*[A-Za-z]{2}\d+\s*$", "", driver_text).strip() or code
+        raw_vehicle_type = str(source.get("loai_xe") or source.get("loaiXe") or "").strip()
         drivers[code] = {
             "employeeCode": code,
             "employeeName": name,
-            "vehicleType": str(source.get("loai_xe") or source.get("loaiXe") or "").strip(),
+            "vehicleType": raw_vehicle_type,
         }
         key = f"{code}:{event_date.day}"
         status = normalize_text(source.get("trangThaiLenXuongCa"))
@@ -6269,8 +6473,23 @@ def accounting_payroll_rows(month: str, view_type: str) -> dict[str, Any]:
             if cargo_mark == "X" or key not in events:
                 events[key] = cargo_mark
             shift_mark = cargo_mark
-        if shift_mark == "X" and normalize_text(source.get("loai_xe") or source.get("loaiXe")) == "xe dien":
+        if raw_vehicle_type:
+            vt_norm = normalize_text(raw_vehicle_type)
+            driver_any_vehicle_types.setdefault(code, []).append((event_date.day, vt_norm, raw_vehicle_type))
+            if shift_mark == "X":
+                driver_working_vehicle_types.setdefault(code, []).append((event_date.day, vt_norm, raw_vehicle_type))
+        if shift_mark == "X" and normalize_text(raw_vehicle_type) == "xe dien":
             electric_workday_keys.add(key)
+
+    for code, driver_info in drivers.items():
+        vt_entries = driver_working_vehicle_types.get(code) or driver_any_vehicle_types.get(code) or []
+        ordered_labels: list[str] = []
+        seen_norms: set[str] = set()
+        for _, vt_norm, vt_label in sorted(vt_entries, key=lambda item: item[0]):
+            if vt_norm and vt_norm not in seen_norms:
+                seen_norms.add(vt_norm)
+                ordered_labels.append(vt_label)
+        driver_info["vehicleType"] = " / ".join(ordered_labels)
 
     overrides: dict[str, str] = {}
     for source in override_sources:
@@ -6345,6 +6564,31 @@ def accounting_payroll_rows(month: str, view_type: str) -> dict[str, Any]:
             "note": str(declaration.get("note") or "Khấu trừ BHXH định kỳ"),
             "recurring": True,
         })
+    diligence_by_driver: dict[str, dict[str, Any]] = {}
+    for d_row in diligence_sources:
+        d_code = str(d_row.get("employeeCode") or "").strip().upper()
+        d_days = _clean_workday_number(d_row.get("days"))
+        if not d_code or d_days <= 0:
+            continue
+        if d_code not in drivers:
+            drivers[d_code] = {
+                "employeeCode": d_code,
+                "employeeName": _payroll_deduction_driver_name(d_code, str(d_row.get("employeeName") or "")),
+                "vehicleType": "",
+            }
+        prev = diligence_by_driver.get(d_code)
+        if prev is None:
+            diligence_by_driver[d_code] = {
+                "id": str(d_row.get("id") or ""),
+                "days": d_days,
+                "notes": [str(d_row.get("note") or "").strip()] if str(d_row.get("note") or "").strip() else [],
+            }
+        else:
+            prev["days"] = _clean_workday_number(float(prev["days"]) + float(d_days))
+            note_txt = str(d_row.get("note") or "").strip()
+            if note_txt and note_txt not in prev["notes"]:
+                prev["notes"].append(note_txt)
+
     for code, driver in sorted(drivers.items(), key=lambda item: normalize_text(item[1]["employeeName"])):
         salary_candidates = [
             row for row in salary_versions.get(code, [])
@@ -6369,13 +6613,22 @@ def accounting_payroll_rows(month: str, view_type: str) -> dict[str, Any]:
             allowances = merge_allowances([{"type": salary.get("allowanceType") or "Khác", "amount": salary.get("allowance") or 0}])
         lunch_break_hours = max(0.0, min(24.0, float(salary.get("lunchBreakHours") or 0)))
         work_days = sum(1 for day in range(1, day_count + 1) if (overrides.get(f"{code}:{day}") or events.get(f"{code}:{day}") or "KL") == "X")
+        diligence_entry = diligence_by_driver.get(code) or {}
+        diligence_days = _clean_workday_number(diligence_entry.get("days", 0))
+        diligence_id = str(diligence_entry.get("id") or "")
+        diligence_note = "; ".join(diligence_entry.get("notes") or [])
+        effective_work_days = _clean_workday_number(work_days + diligence_days)
         recorded_overtime_minutes = 0
         overtime_minutes = 0
+        driver_standard_work_hours: float = 9.0
         if view_type == "cargo":
+            seen_std_hours: list[float] = []
             for day in range(1, day_count + 1):
                 key = f"{code}:{day}"
                 if (overrides.get(key) or events.get(key) or "KL") == "X":
                     overtime_source = overtime_events.get(key) or {}
+                    if overtime_source:
+                        seen_std_hours.append(cargo_standard_work_hours(overtime_source.get("soGioLamChuan")))
                     recorded_daily_overtime_minutes = cargo_overtime_before_lunch_from_clock_minutes(
                         overtime_source.get("gioBatDau"), overtime_source.get("gioKetThuc"),
                         overtime_source.get("soGioLamChuan"),
@@ -6386,13 +6639,13 @@ def accounting_payroll_rows(month: str, view_type: str) -> dict[str, Any]:
                     )
                     recorded_overtime_minutes += recorded_daily_overtime_minutes
                     overtime_minutes += daily_overtime_minutes
+            if seen_std_hours:
+                driver_standard_work_hours = seen_std_hours[-1]
         base_salary = round(float(salary.get("baseSalary") or 0))
         fixed_total_allowance = sum(item["amount"] for item in allowances)
+        total_allowance = fixed_total_allowance
         electric_work_days = sum(1 for day in range(1, day_count + 1) if f"{code}:{day}" in electric_workday_keys)
-        electric_charging_allowance = round(500_000 / required_days * electric_work_days) if required_days > 0 else 0
-        if electric_charging_allowance > 0:
-            allowances = merge_allowances([*allowances, {"type": "Phụ cấp sạc điện", "amount": electric_charging_allowance}])
-        total_allowance = fixed_total_allowance + electric_charging_allowance
+        electric_charging_bonus = round(500_000 / required_days * electric_work_days) if required_days > 0 else 0
         overtime_pay = round(overtime_minutes / 60 * 30_000) if view_type == "cargo" else 0
         remaining_leave_days, extra_workday_bonus = cargo_extra_workday_bonus(
             work_days,
@@ -6417,7 +6670,7 @@ def accounting_payroll_rows(month: str, view_type: str) -> dict[str, Any]:
         )
         holiday_work_days = len(holiday_details)
         holiday_bonus = holiday_bonus_per_day * holiday_work_days
-        attendance_credited_days = work_days + (len(holidays_by_date) if view_type == "travel" else 0)
+        attendance_credited_days = _clean_workday_number(effective_work_days + (len(holidays_by_date) if view_type == "travel" else 0))
         attendance_bonus = attendance_bonus_rate_value if attendance_credited_days >= required_days else 0
         fuel = fuel_by_driver.get(code, {})
         fuel_saving_bonus = int(fuel.get("savingBonus") or 0)
@@ -6426,15 +6679,18 @@ def accounting_payroll_rows(month: str, view_type: str) -> dict[str, Any]:
         travel_revenue_bonus = round(travel_revenue * TRAVEL_REVENUE_BONUS_RATE) if view_type == "travel" else 0
         deductions = deductions_by_driver.get(code, [])
         total_deduction = sum(item["amount"] for item in deductions)
+        # Ngày công chuyên cần chỉ dùng để xét nhận Thưởng đủ công (attendance_bonus),
+        # không tính vào lương ngày công chuẩn hay ngày công tăng ca Xe Hàng.
+        paid_work_days = min(float(work_days), float(required_days)) if view_type == "cargo" else float(work_days)
         regular_workday_salary = (
-            round((base_salary + fixed_total_allowance) / required_days * work_days) + electric_charging_allowance
+            round((base_salary + fixed_total_allowance) / required_days * paid_work_days)
             if required_days > 0
             else 0
         )
         gross_salary = (
-            regular_workday_salary + attendance_bonus + holiday_bonus + travel_revenue_bonus
+            regular_workday_salary + attendance_bonus + holiday_bonus + travel_revenue_bonus + electric_charging_bonus
             if view_type == "travel"
-            else base_salary + total_allowance + overtime_pay + extra_workday_bonus + attendance_bonus + holiday_bonus
+            else regular_workday_salary + overtime_pay + extra_workday_bonus + attendance_bonus + holiday_bonus + electric_charging_bonus
         )
         # Fuel overuse is a separate charge collected from the driver, so it
         # reduces the amount actually paid without being merged into the
@@ -6444,9 +6700,235 @@ def accounting_payroll_rows(month: str, view_type: str) -> dict[str, Any]:
         payroll_note = str((payroll_notes.get(code) or {}).get("note") or "").strip()
         if not payroll_note:
             payroll_note = next((str(item.get("note") or "").strip() for item in deductions if normalize_text(item.get("type")) == "khac" and str(item.get("note") or "").strip()), "")
-        output_rows.append({**driver, "position": position, "requiredDays": required_days, "workDays": work_days, "attendanceCreditedDays": attendance_credited_days, "baseSalary": base_salary, "allowances": allowances, "totalAllowance": total_allowance, "regularWorkdaySalary": regular_workday_salary, "lunchBreakHours": lunch_break_hours, "recordedOvertimeMinutes": recorded_overtime_minutes, "overtimeMinutes": overtime_minutes, "overtimePay": overtime_pay, "remainingLeaveDays": remaining_leave_days, "extraWorkdayBonus": extra_workday_bonus, "attendanceBonusRate": attendance_bonus_rate_value, "attendanceBonus": attendance_bonus, "holidayWorkDays": holiday_work_days, "holidayBonusPerDay": holiday_bonus_per_day, "holidayBonus": holiday_bonus, "holidayDates": [item["date"] for item in holiday_details], "holidayDetails": holiday_details, "travelRevenue": travel_revenue, "travelRevenueBonus": travel_revenue_bonus, "fuelSavingBonus": fuel_saving_bonus, "fuelOveruseCharge": fuel_overuse_charge, "deductions": deductions, "totalDeduction": total_deduction, "grossSalary": gross_salary, "totalSalary": net_salary, "bankName": str(salary.get("bankName") or ""), "accountNumber": str(salary.get("accountNumber") or ""), "accountHolder": str(salary.get("accountHolder") or ""), "salaryEffectiveMonth": str(salary.get("effectiveMonth") or ""), "salaryDeclared": bool(salary), "payrollNote": payroll_note})
+        output_rows.append({**driver, "position": position, "requiredDays": required_days, "workDays": work_days, "diligenceDays": diligence_days, "diligenceId": diligence_id, "diligenceNote": diligence_note, "effectiveWorkDays": effective_work_days, "attendanceCreditedDays": attendance_credited_days, "baseSalary": base_salary, "allowances": allowances, "totalAllowance": total_allowance, "regularWorkdaySalary": regular_workday_salary, "electricWorkDays": electric_work_days, "electricChargingBonus": electric_charging_bonus, "standardWorkHours": driver_standard_work_hours, "lunchBreakHours": lunch_break_hours, "recordedOvertimeMinutes": recorded_overtime_minutes, "overtimeMinutes": overtime_minutes, "overtimePay": overtime_pay, "remainingLeaveDays": remaining_leave_days, "extraWorkdayBonus": extra_workday_bonus, "attendanceBonusRate": attendance_bonus_rate_value, "attendanceBonus": attendance_bonus, "holidayWorkDays": holiday_work_days, "holidayBonusPerDay": holiday_bonus_per_day, "holidayBonus": holiday_bonus, "holidayDates": [item["date"] for item in holiday_details], "holidayDetails": holiday_details, "travelRevenue": travel_revenue, "travelRevenueBonus": travel_revenue_bonus, "fuelSavingBonus": fuel_saving_bonus, "fuelOveruseCharge": fuel_overuse_charge, "deductions": deductions, "totalDeduction": total_deduction, "grossSalary": gross_salary, "totalSalary": net_salary, "bankName": str(salary.get("bankName") or ""), "accountNumber": str(salary.get("accountNumber") or ""), "accountHolder": str(salary.get("accountHolder") or ""), "salaryEffectiveMonth": str(salary.get("effectiveMonth") or ""), "salaryDeclared": bool(salary), "payrollNote": payroll_note})
     deduction_types = order_deduction_types([str(item.get("type") or "Khoản trừ").strip() or "Khoản trừ" for row in output_rows for item in (row.get("deductions") or [])])
-    return {"month": month, "viewType": view_type, "dayCount": day_count, "requiredDays": required_days, "bonusAmount": bonus_amount, "holidays": list(holidays_by_date.values()), "holidayBonusTotal": sum(row.get("holidayBonus", 0) for row in output_rows), "extraWorkdayBonusTotal": sum(row.get("extraWorkdayBonus", 0) for row in output_rows), "travelRevenueTotal": sum(row.get("travelRevenue", 0) for row in output_rows), "travelRevenueBonusRate": round(TRAVEL_REVENUE_BONUS_RATE * 100) if view_type == "travel" else 0, "travelRevenueBonusTotal": sum(row.get("travelRevenueBonus", 0) for row in output_rows), "fuelSavingBonusTotal": sum(row.get("fuelSavingBonus", 0) for row in output_rows), "fuelOveruseChargeTotal": sum(row.get("fuelOveruseCharge", 0) for row in output_rows), "deductionTotal": sum(row.get("totalDeduction", 0) for row in output_rows), "deductionTypes": deduction_types, "overtimeRate": 30_000 if view_type == "cargo" else 0, "rows": output_rows, "locked": False, "lockedBy": "", "lockedAt": "", "fetchedAt": now_iso()}
+    return {"month": month, "viewType": view_type, "dayCount": day_count, "requiredDays": required_days, "bonusAmount": bonus_amount, "holidays": list(holidays_by_date.values()), "diligenceDaysTotal": _clean_workday_number(sum(float(row.get("diligenceDays") or 0) for row in output_rows)), "holidayBonusTotal": sum(row.get("holidayBonus", 0) for row in output_rows), "electricChargingBonusTotal": sum(row.get("electricChargingBonus", 0) for row in output_rows), "extraWorkdayBonusTotal": sum(row.get("extraWorkdayBonus", 0) for row in output_rows), "travelRevenueTotal": sum(row.get("travelRevenue", 0) for row in output_rows), "travelRevenueBonusRate": round(TRAVEL_REVENUE_BONUS_RATE * 100) if view_type == "travel" else 0, "travelRevenueBonusTotal": sum(row.get("travelRevenueBonus", 0) for row in output_rows), "fuelSavingBonusTotal": sum(row.get("fuelSavingBonus", 0) for row in output_rows), "fuelOveruseChargeTotal": sum(row.get("fuelOveruseCharge", 0) for row in output_rows), "deductionTotal": sum(row.get("totalDeduction", 0) for row in output_rows), "deductionTypes": deduction_types, "overtimeRate": 30_000 if view_type == "cargo" else 0, "rows": output_rows, "locked": False, "lockedBy": "", "lockedAt": "", "fetchedAt": now_iso()}
+
+
+def _monthly_driver_actual_workdays(month: str) -> tuple[int, list[dict[str, Any]], dict[str, int]]:
+    year, month_number = (int(part) for part in month.split("-"))
+    next_month = datetime(year + (month_number == 12), 1 if month_number == 12 else month_number + 1, 1)
+    day_count = (next_month - timedelta(days=1)).day
+    required_days = max(0, day_count - 2)
+    holiday_sources = active_payroll_holidays(month)
+    holidays_by_date = {
+        str(row.get("date") or "")[:10]: row
+        for row in holiday_sources
+        if re.fullmatch(r"\d{4}-\d{2}-\d{2}", str(row.get("date") or "")[:10])
+    }
+    drivers_by_group: dict[tuple[str, str], str] = {}
+    events_by_group: dict[tuple[str, str, int], str] = {}
+    all_known_drivers: dict[str, tuple[str, str]] = {}
+    for source in roster_rows():
+        driver_text = str(source.get("hoTenMSNVLaiXe") or "").strip()
+        code_match = re.search(r"-\s*([A-Za-z]{2}\d+)\s*$", driver_text)
+        if not code_match:
+            continue
+        code = code_match.group(1).upper()
+        name = re.sub(r"\s*-\s*[A-Za-z]{2}\d+\s*$", "", driver_text).strip() or code
+        is_cargo = "taivan945kg" in normalize_text(source.get("so_cho")).replace(" ", "")
+        vt = "cargo" if is_cargo else "travel"
+        all_known_drivers[code] = (name, vt)
+        try:
+            event_date = parse_roster_date(source.get("thoiGianTao"))
+        except Exception:
+            continue
+        if event_date.strftime("%Y-%m") != month:
+            continue
+        drivers_by_group[(vt, code)] = name
+        key = (vt, code, event_date.day)
+        if vt == "travel":
+            mark = travel_roster_mark(source.get("trangThaiLenXuongCa"))
+        else:
+            mark = cargo_roster_mark(source.get("trangThaiLenXuongCa"), event_date, holidays_by_date)
+        if mark == "X" or key not in events_by_group:
+            events_by_group[key] = mark
+
+    overrides_by_group: dict[tuple[str, str, int], str] = {}
+    for source in worksheet_records(attendance_overrides_worksheet(), ATTENDANCE_OVERRIDE_HEADERS):
+        if str(source.get("month") or "").strip() != month:
+            continue
+        vt = str(source.get("viewType") or "").strip().lower()
+        code = str(source.get("employeeCode") or "").strip().upper()
+        try:
+            day_num = int(str(source.get("day") or "0").strip())
+        except ValueError:
+            continue
+        mark = str(source.get("mark") or "").strip().upper()
+        if vt in {"travel", "cargo"} and code and 1 <= day_num <= day_count and mark in {"X", "O", "KL"}:
+            overrides_by_group[(vt, code, day_num)] = mark
+
+    for s_row in worksheet_records(driver_salaries_worksheet(), DRIVER_SALARY_HEADERS):
+        code = str(s_row.get("employeeCode") or "").strip().upper()
+        name = str(s_row.get("employeeName") or "").strip()
+        if code and code not in all_known_drivers:
+            all_known_drivers[code] = (name or code, "travel")
+
+    actual_map: dict[str, int] = {}
+    driver_options: list[dict[str, Any]] = []
+    seen_pairs: set[tuple[str, str]] = set()
+    for (vt, code), name in drivers_by_group.items():
+        w_days = sum(
+            1 for day in range(1, day_count + 1)
+            if (overrides_by_group.get((vt, code, day)) or events_by_group.get((vt, code, day)) or "KL") == "X"
+        )
+        actual_map[f"{vt}:{code}"] = w_days
+        seen_pairs.add((vt, code))
+        driver_options.append({
+            "employeeCode": code,
+            "employeeName": name,
+            "viewType": vt,
+            "actualWorkDays": w_days,
+            "requiredDays": required_days,
+        })
+    for code, (name, default_vt) in all_known_drivers.items():
+        for vt in ("travel", "cargo"):
+            if (vt, code) not in seen_pairs and vt == default_vt:
+                actual_map[f"{vt}:{code}"] = 0
+                driver_options.append({
+                    "employeeCode": code,
+                    "employeeName": name,
+                    "viewType": vt,
+                    "actualWorkDays": 0,
+                    "requiredDays": required_days,
+                })
+    driver_options.sort(key=lambda item: (item["viewType"], normalize_text(item["employeeName"])))
+    return required_days, driver_options, actual_map
+
+
+@app.get("/api/accounting/diligence-days")
+def list_accounting_diligence_days(request: Request, month: str = "", viewType: str = "") -> dict[str, Any]:
+    user = current_user(request)
+    if str(user.get("role") or "") not in {"admin", "ke_toan"}:
+        raise HTTPException(status_code=403, detail="Chỉ bộ phận Kế toán được quản lý ngày công chuyên cần.")
+    target_month = month if re.fullmatch(r"\d{4}-\d{2}", month or "") else datetime.now().strftime("%Y-%m")
+    if viewType and viewType not in {"travel", "cargo"}:
+        raise HTTPException(status_code=400, detail="Nhóm tài xế không hợp lệ.")
+    required_days, driver_options, actual_map = _monthly_driver_actual_workdays(target_month)
+    locks = payroll_lock_summary(target_month)
+    rows = active_diligence_days(target_month, viewType)
+    rows.sort(key=lambda row: (str(row.get("viewType") or ""), normalize_text(row.get("employeeName")), str(row.get("createdAt") or "")))
+    for row in rows:
+        code = str(row.get("employeeCode") or "").strip().upper()
+        vt = str(row.get("viewType") or "travel").strip().lower() or "travel"
+        row["employeeName"] = _payroll_deduction_driver_name(code, str(row.get("employeeName") or ""))
+        actual_days = actual_map.get(f"{vt}:{code}", 0)
+        row["actualWorkDays"] = actual_days
+        row["requiredDays"] = required_days
+        row["effectiveWorkDays"] = _clean_workday_number(actual_days + float(row.get("days") or 0))
+        row["locked"] = bool(locks.get(vt))
+    return {
+        "sheetName": DILIGENCE_DAYS_SHEET_NAME,
+        "month": target_month,
+        "requiredDays": required_days,
+        "locks": {vt: bool(lock_val) for vt, lock_val in locks.items()},
+        "drivers": driver_options,
+        "rows": rows,
+        "fetchedAt": now_iso(),
+    }
+
+
+@app.post("/api/accounting/diligence-days")
+def create_accounting_diligence_days(payload: DiligenceDayInput, request: Request) -> dict[str, Any]:
+    user = current_user(request)
+    if str(user.get("role") or "") not in {"admin", "ke_toan"}:
+        raise HTTPException(status_code=403, detail="Chỉ bộ phận Kế toán được khai báo ngày công chuyên cần.")
+    if payroll_lock_for(payload.month, payload.viewType):
+        raise HTTPException(status_code=409, detail="Tháng này đã chốt lương, không thể khai báo ngày công chuyên cần.")
+    code = payload.employeeCode.strip().upper()
+    days_val = _clean_workday_number(payload.days)
+    if days_val <= 0:
+        raise HTTPException(status_code=400, detail="Số ngày công chuyên cần phải lớn hơn 0.")
+    existing_rows = active_diligence_days(payload.month, payload.viewType)
+    if any(str(item.get("employeeCode") or "").strip().upper() == code for item in existing_rows):
+        raise HTTPException(
+            status_code=409,
+            detail="Nhân viên này đã có khai báo ngày công chuyên cần trong tháng. Vui lòng bấm Sửa trên dòng hiện có.",
+        )
+    row = {
+        "id": secrets.token_hex(8),
+        "month": payload.month,
+        "viewType": payload.viewType,
+        "employeeCode": code,
+        "employeeName": _payroll_deduction_driver_name(code, payload.employeeName),
+        "days": days_val,
+        "note": payload.note.strip(),
+        "createdBy": current_user_display_name(request),
+        "createdAt": now_iso(),
+        "updatedBy": "",
+        "updatedAt": "",
+        "status": "active",
+    }
+    worksheet = diligence_days_worksheet()
+    append_worksheet_row(worksheet, [row.get(header, "") for header in DILIGENCE_DAY_HEADERS])
+    invalidate_worksheet_cache(worksheet)
+    log_action(request, "create_diligence_days", "payroll", f"{payload.viewType}:{payload.month}:{code}", after=row)
+    return {"ok": True, "row": row}
+
+
+@app.put("/api/accounting/diligence-days/{item_id}")
+def update_accounting_diligence_days(item_id: str, payload: DiligenceDayInput, request: Request) -> dict[str, Any]:
+    user = current_user(request)
+    if str(user.get("role") or "") not in {"admin", "ke_toan"}:
+        raise HTTPException(status_code=403, detail="Chỉ bộ phận Kế toán được sửa ngày công chuyên cần.")
+    worksheet = diligence_days_worksheet()
+    row_number = find_row_by_id(worksheet, item_id)
+    if row_number is None:
+        raise HTTPException(status_code=404, detail="Không tìm thấy khai báo ngày công chuyên cần.")
+    existing = row_by_id(worksheet_records(worksheet, DILIGENCE_DAY_HEADERS, force_refresh=True), item_id) or {}
+    if payroll_lock_for(str(existing.get("month") or ""), str(existing.get("viewType") or "travel")) or payroll_lock_for(payload.month, payload.viewType):
+        raise HTTPException(status_code=409, detail="Tháng này đã chốt lương, không thể chỉnh sửa ngày công chuyên cần.")
+    code = payload.employeeCode.strip().upper()
+    days_val = _clean_workday_number(payload.days)
+    if days_val <= 0:
+        raise HTTPException(status_code=400, detail="Số ngày công chuyên cần phải lớn hơn 0.")
+    if any(
+        str(item.get("id") or "") != item_id
+        and str(item.get("employeeCode") or "").strip().upper() == code
+        for item in active_diligence_days(payload.month, payload.viewType)
+    ):
+        raise HTTPException(status_code=409, detail="Nhân viên này đã có một dòng khai báo ngày công chuyên cần khác trong tháng.")
+    updated = {
+        **existing,
+        "id": item_id,
+        "month": payload.month,
+        "viewType": payload.viewType,
+        "employeeCode": code,
+        "employeeName": _payroll_deduction_driver_name(code, payload.employeeName),
+        "days": days_val,
+        "note": payload.note.strip(),
+        "updatedBy": current_user_display_name(request),
+        "updatedAt": now_iso(),
+        "status": "active",
+    }
+    update_row_by_headers(worksheet, row_number, DILIGENCE_DAY_HEADERS, updated)
+    invalidate_worksheet_cache(worksheet)
+    log_action(request, "update_diligence_days", "payroll", item_id, before=existing, after=updated)
+    return {"ok": True, "row": updated}
+
+
+@app.delete("/api/accounting/diligence-days/{item_id}")
+def delete_accounting_diligence_days(item_id: str, request: Request) -> dict[str, Any]:
+    user = current_user(request)
+    if str(user.get("role") or "") not in {"admin", "ke_toan"}:
+        raise HTTPException(status_code=403, detail="Chỉ bộ phận Kế toán được xóa ngày công chuyên cần.")
+    worksheet = diligence_days_worksheet()
+    row_number = find_row_by_id(worksheet, item_id)
+    if row_number is None:
+        raise HTTPException(status_code=404, detail="Không tìm thấy khai báo ngày công chuyên cần.")
+    existing = row_by_id(worksheet_records(worksheet, DILIGENCE_DAY_HEADERS, force_refresh=True), item_id) or {}
+    if payroll_lock_for(str(existing.get("month") or ""), str(existing.get("viewType") or "travel")):
+        raise HTTPException(status_code=409, detail="Tháng này đã chốt lương, không thể xóa ngày công chuyên cần.")
+    deleted = {
+        **existing,
+        "status": "Đã xóa",
+        "updatedBy": current_user_display_name(request),
+        "updatedAt": now_iso(),
+    }
+    update_row_by_headers(worksheet, row_number, DILIGENCE_DAY_HEADERS, deleted)
+    invalidate_worksheet_cache(worksheet)
+    log_action(request, "delete_diligence_days", "payroll", item_id, before=existing, after=deleted)
+    return {"ok": True}
 
 
 @app.get("/api/accounting/payroll-notes")
@@ -6907,7 +7389,15 @@ def _build_driver_payslip_workbook(
     if is_cargo and str(driver.get("position") or "").strip():
         metric("Chức vụ", str(driver.get("position") or "").strip(), "")
     metric("Số ngày công chuẩn", driver.get("requiredDays", 0), "ngày")
-    metric("Số ngày công đi làm", driver.get("workDays", 0), "ngày")
+    metric("Số ngày công đi làm thực tế", driver.get("workDays", 0), "ngày")
+    diligence_val = _clean_workday_number(driver.get("diligenceDays", 0))
+    diligence_note_label = str(driver.get("diligenceNote") or "").strip()
+    metric(
+        f"Ngày công chuyên cần bổ sung ({diligence_note_label})" if diligence_note_label else "Ngày công chuyên cần bổ sung",
+        diligence_val,
+        "ngày",
+    )
+    metric("Tổng công xét thưởng đủ công", _clean_workday_number(driver.get("effectiveWorkDays", driver.get("workDays", 0))), "ngày")
     metric("Số ngày lễ đi làm", driver.get("holidayWorkDays", 0), "ngày")
 
     section("THU NHẬP")
@@ -6915,8 +7405,10 @@ def _build_driver_payslip_workbook(
     for allowance in merge_allowances(driver.get("allowances") or []):
         metric(f"Phụ cấp: {str(allowance.get('type') or 'Khác')}", allowance.get("amount", 0))
     metric("Tổng phụ cấp", driver.get("totalAllowance", 0))
-    if not is_cargo:
-        metric("Lương cơ bản theo ngày công thường", driver.get("regularWorkdaySalary", 0))
+    metric(
+        "Lương theo ngày công thực tế" if is_cargo else "Lương cơ bản theo ngày công thường",
+        driver.get("regularWorkdaySalary", 0),
+    )
     if is_cargo:
         metric("Giờ nghỉ trưa mỗi ngày", driver.get("lunchBreakHours", 0), "giờ")
         metric("Giờ tăng ca", round(float(driver.get("overtimeMinutes") or 0) / 60, 2), "giờ")
@@ -6926,6 +7418,7 @@ def _build_driver_payslip_workbook(
     metric("Thưởng đủ công", driver.get("attendanceBonus", 0))
     metric("Thưởng ngày lễ", driver.get("holidayBonus", 0))
     if not is_cargo:
+        metric("Phụ cấp sạc điện", driver.get("electricChargingBonus", 0))
         metric("Doanh thu tháng", driver.get("travelRevenue", 0))
         metric(f"Thưởng doanh thu {payroll_payload.get('travelRevenueBonusRate', 10)}%", driver.get("travelRevenueBonus", 0))
     metric("Lương gộp", driver.get("grossSalary", 0), fill=pale_green)
@@ -6958,10 +7451,11 @@ def _build_driver_payslip_workbook(
         else "Thưởng ngày lễ = ((Lương cơ bản + Tổng phụ cấp) / Công chuẩn) × 3 × Số ngày lễ đi làm. "
     )
     if is_cargo:
+        formula_note += "Lương theo ngày công thực tế = ((Lương cơ bản + Phụ cấp) / Công chuẩn) × min(Công thực tế, Công chuẩn). Ngày công chuyên cần chỉ cộng để xét nhận Thưởng đủ công, không tính vào Lương ngày công thực tế. "
         formula_note += "Thưởng đủ công: Nhân Viên Áp Tải 500.000 VNĐ, các chức vụ Xe Hàng khác 1.000.000 VNĐ. "
         formula_note += "Giờ tăng ca tính lương mỗi ngày = tối đa(Giờ kết thúc - Giờ bắt đầu - soGioLamChuan của ca - Giờ nghỉ trưa, 0), sau đó làm tròn theo quy định; nếu soGioLamChuan trống hoặc không hợp lệ thì dùng 9 giờ. "
         formula_note += "Thưởng ngày công tăng ca = ((Lương cơ bản + Phụ cấp) / Công chuẩn) × 1,5 × Số ngày còn phép. "
-    formula_note += "Thực nhận = Lương gộp - Tổng khoản trừ." if is_cargo else "Thưởng đủ công khi Công thực tế + Số ngày lễ đã khai báo ≥ Công chuẩn. Thực nhận = Lương cơ bản theo ngày công thường - Tổng khoản trừ + Thưởng đủ công + Thưởng ngày lễ + Thưởng doanh thu 10% + Thưởng tiết kiệm xăng - Thu vượt định mức."
+    formula_note += "Thực nhận = Lương gộp - Tổng khoản trừ." if is_cargo else "Thưởng đủ công khi (Công thực tế + Công chuyên cần + Số ngày lễ đã khai báo) ≥ Công chuẩn (Công chuyên cần không tính vào Lương ngày công thường). Phụ cấp sạc điện là khoản thưởng riêng theo số ngày chạy xe điện (không cộng vào Tổng phụ cấp lương). Thực nhận = Lương cơ bản theo ngày công thường - Tổng khoản trừ + Thưởng đủ công + Thưởng ngày lễ + Phụ cấp sạc điện + Thưởng doanh thu 10% + Thưởng tiết kiệm xăng - Thu vượt định mức."
     summary.cell(current_row, 1, formula_note)
     summary.cell(current_row, 1).font = Font(name="Arial", size=10, italic=True, color=muted)
     summary.cell(current_row, 1).alignment = Alignment(wrap_text=True)
@@ -7319,16 +7813,14 @@ def export_accounting_payroll(request: Request, month: str = "", viewType: str =
             if deduction_type not in deduction_types:
                 deduction_types.append(deduction_type)
     deduction_types = order_deduction_types(deduction_types)
-    headers = ["STT", "Mã NV", "Họ và tên", "Loại xe", "Công chuẩn", "Công thực tế", "Lương cơ bản", *allowance_types, "Tổng phụ cấp"]
-    if viewType == "travel":
-        headers += ["Lương cơ bản theo ngày công thường"]
-    else:
+    headers = ["STT", "Mã NV", "Họ và tên", "Loại xe", "Công chuẩn", "Công thực tế", "Công chuyên cần", "Công xét chuyên cần", "Lương cơ bản", *allowance_types, "Tổng phụ cấp", "Lương cơ bản theo ngày công thường"]
+    if viewType == "cargo":
         headers += ["Giờ chuẩn/ngày", "Số giờ tăng ca", "Giờ nghỉ trưa/ngày"]
     headers += [*deduction_types, "Tổng khoản trừ"]
     if viewType == "cargo":
         headers += ["Giờ tăng ca tính lương", "Tiền tăng ca", "Số ngày còn phép trong tháng", "Tiền thưởng ngày công tăng ca"]
     if viewType == "travel":
-        headers += ["Thưởng đủ công", "Ngày lễ đi làm", "Thưởng ngày lễ", "Doanh thu tháng", "Thưởng doanh thu 10%", "Thưởng tiết kiệm xăng", "Thu vượt định mức", "Tổng lương", "Ngân hàng", "Số tài khoản", "Chủ tài khoản", "Ghi chú"]
+        headers += ["Thưởng đủ công", "Ngày lễ đi làm", "Thưởng ngày lễ", "Phụ cấp sạc điện", "Doanh thu tháng", "Thưởng doanh thu 10%", "Thưởng tiết kiệm xăng", "Thu vượt định mức", "Tổng lương", "Ngân hàng", "Số tài khoản", "Chủ tài khoản", "Ghi chú"]
     else:
         headers += ["Thưởng đủ công", "Ngày lễ đi làm", "Thưởng ngày lễ", "Tổng lương", "Ngân hàng", "Số tài khoản", "Chủ tài khoản", "Ghi chú"]
     sheet.merge_cells(start_row=1, start_column=1, end_row=1, end_column=len(headers))
@@ -7352,18 +7844,19 @@ def export_accounting_payroll(request: Request, month: str = "", viewType: str =
         for item in row_allowances:
             allowance_type = canonical_allowance_type(item.get("type"))
             allowance_by_type[allowance_type] = allowance_by_type.get(allowance_type, 0) + round(float(item.get("amount") or 0))
-        values = [index, row["employeeCode"], row["employeeName"], row.get("vehicleType", ""), row["requiredDays"], row["workDays"], row["baseSalary"]]
+        diligence_days_val = _clean_workday_number(row.get("diligenceDays", 0))
+        effective_days_val = _clean_workday_number(row.get("effectiveWorkDays", row["workDays"]))
+        values = [index, row["employeeCode"], row["employeeName"], row.get("vehicleType", ""), row["requiredDays"], row["workDays"], diligence_days_val, effective_days_val, row["baseSalary"]]
         values += [allowance_by_type.get(allowance_type, 0) for allowance_type in allowance_types]
         deduction_by_type = {}
         for item in row.get("deductions") or []:
             deduction_type = str(item.get("type") or "Khoản trừ").strip() or "Khoản trừ"
             deduction_by_type[deduction_type] = deduction_by_type.get(deduction_type, 0) + round(float(item.get("amount") or 0))
-        values += [row["totalAllowance"]]
-        if viewType == "travel":
-            regular_workday_salary = round(float(row.get("regularWorkdaySalary") or 0))
-            values += [regular_workday_salary]
-        else:
-            values += [9, row.get("recordedOvertimeMinutes", 0) / 1440, row.get("lunchBreakHours", 0)]
+        values += [row["totalAllowance"], round(float(row.get("regularWorkdaySalary") or 0))]
+        if viewType == "cargo":
+            std_hours = row.get("standardWorkHours", 9)
+            std_hours_display = int(std_hours) if float(std_hours).is_integer() else std_hours
+            values += [std_hours_display, row.get("recordedOvertimeMinutes", 0) / 1440, row.get("lunchBreakHours", 0)]
         values += [deduction_by_type.get(deduction_type, 0) for deduction_type in deduction_types]
         values += [row.get("totalDeduction", 0)]
         deduction_notes = []
@@ -7390,37 +7883,37 @@ def export_accounting_payroll(request: Request, month: str = "", viewType: str =
                 result = [existing for existing in result if existing.casefold() not in folded]
                 result.append(normalized)
             return "; ".join(result)
+        diligence_raw_note = str(row.get("diligenceNote") or "").strip()
+        diligence_note_text = f"Công chuyên cần (+{diligence_days_val}): {diligence_raw_note}" if diligence_days_val and diligence_raw_note else ""
         if viewType == "cargo":
             values += [row["overtimeMinutes"] / 1440, row["overtimePay"], row.get("remainingLeaveDays", 0), row.get("extraWorkdayBonus", 0)]
         if viewType == "travel":
             salary_note = "" if row["salaryDeclared"] else "Chưa khai báo lương"
             payroll_note = str(row.get("payrollNote") or "").strip()
-            values += [row["attendanceBonus"], row.get("holidayWorkDays", 0), row.get("holidayBonus", 0), row.get("travelRevenue", 0), row.get("travelRevenueBonus", 0), row.get("fuelSavingBonus", 0), row.get("fuelOveruseCharge", 0), row["totalSalary"], row["bankName"], row["accountNumber"], row["accountHolder"], combined_note_text(salary_note, deduction_note_text, payroll_note)]
+            values += [row["attendanceBonus"], row.get("holidayWorkDays", 0), row.get("holidayBonus", 0), row.get("electricChargingBonus", 0), row.get("travelRevenue", 0), row.get("travelRevenueBonus", 0), row.get("fuelSavingBonus", 0), row.get("fuelOveruseCharge", 0), row["totalSalary"], row["bankName"], row["accountNumber"], row["accountHolder"], combined_note_text(salary_note, diligence_note_text, deduction_note_text, payroll_note)]
         else:
             salary_note = "" if row["salaryDeclared"] else "Chưa khai báo lương"
             payroll_note = str(row.get("payrollNote") or "").strip()
-            values += [row["attendanceBonus"], row.get("holidayWorkDays", 0), row.get("holidayBonus", 0), row["totalSalary"], row["bankName"], row["accountNumber"], row["accountHolder"], combined_note_text(salary_note, deduction_note_text, payroll_note)]
+            values += [row["attendanceBonus"], row.get("holidayWorkDays", 0), row.get("holidayBonus", 0), row["totalSalary"], row["bankName"], row["accountNumber"], row["accountHolder"], combined_note_text(salary_note, diligence_note_text, deduction_note_text, payroll_note)]
         for column, value in enumerate(values, 1):
             cell = sheet.cell(index + 3, column, value)
             cell.border = border
             cell.alignment = Alignment(vertical="center", wrap_text=True)
             if header := headers[column - 1]:
-                if header in {"Lương cơ bản", "Tổng phụ cấp", "Lương cơ bản theo ngày công thường", "Tổng khoản trừ", "Tiền tăng ca", "Tiền thưởng ngày công tăng ca", "Thưởng đủ công", "Thưởng ngày lễ", "Doanh thu tháng", "Thưởng doanh thu 10%", "Thưởng tiết kiệm xăng", "Thu vượt định mức", "Tổng lương"} or header in allowance_types or header in deduction_types:
+                if header in {"Lương cơ bản", "Tổng phụ cấp", "Lương cơ bản theo ngày công thường", "Tổng khoản trừ", "Tiền tăng ca", "Tiền thưởng ngày công tăng ca", "Thưởng đủ công", "Thưởng ngày lễ", "Phụ cấp sạc điện", "Doanh thu tháng", "Thưởng doanh thu 10%", "Thưởng tiết kiệm xăng", "Thu vượt định mức", "Tổng lương"} or header in allowance_types or header in deduction_types:
                     cell.number_format = '#,##0'
                 elif header in {"Số giờ tăng ca", "Giờ tăng ca tính lương"}:
                     cell.number_format = '[h]:mm'
-                elif header in {"Giờ chuẩn/ngày", "Giờ nghỉ trưa/ngày"}:
+                elif header in {"Giờ chuẩn/ngày", "Giờ nghỉ trưa/ngày", "Công chuyên cần", "Công xét chuyên cần"}:
                     cell.number_format = 'General'
         sheet.row_dimensions[index + 3].height = 24
-    widths = [6, 12, 25, 12, 12, 16] + [20] * len(allowance_types) + [16]
-    if viewType == "travel":
-        widths += [24]
-    else:
+    widths = [6, 12, 25, 18, 12, 12, 15, 18, 16] + [20] * len(allowance_types) + [16, 24]
+    if viewType == "cargo":
         widths += [16, 17, 18]
     widths += [20] * len(deduction_types) + [16]
     widths += [14, 16, 22, 24] if viewType == "cargo" else []
     widths += [18, 16, 18]
-    widths += [18, 18, 18, 23, 20, 18, 18, 18, 28] if viewType == "travel" else [20, 18, 18, 18, 28]
+    widths += [18, 18, 18, 18, 23, 20, 18, 18, 18, 28] if viewType == "travel" else [20, 18, 18, 18, 28]
     for column in range(1, len(headers) + 1):
         sheet.column_dimensions[get_column_letter(column)].width = widths[column - 1]
     sheet.freeze_panes = "A4"
@@ -7617,8 +8110,11 @@ def export_accounting_attendance(request: Request, month: str = "", viewType: st
         overtime_sheet.row_dimensions[1].height = 28
 
         def clock_value(raw_value: Any) -> Any:
+            parsed_dt = parse_payroll_shift_datetime(raw_value)
+            if parsed_dt is not None:
+                return parsed_dt.time().replace(second=0, microsecond=0)
             text = str(raw_value or "").strip()
-            match = re.fullmatch(r"(\d{1,2}):(\d{2})(?::\d{2})?", text)
+            match = re.search(r"(?:^|\s|T)(\d{1,2}):(\d{2})(?::\d{2})?$", text)
             if not match:
                 return text
             return datetime(2000, 1, 1, int(match.group(1)), int(match.group(2))).time()
@@ -7967,6 +8463,16 @@ def delete_customer(customer_id: str, request: Request) -> dict[str, Any]:
 @app.get("/api/tours")
 def list_tours() -> dict[str, Any]:
     return {"sheetName": TOURS_SHEET_NAME, "rows": tour_records(), "fetchedAt": now_iso()}
+
+
+@app.get("/api/internal/contract-pricing")
+def get_internal_contract_pricing(request: Request) -> dict[str, Any]:
+    provided_token = request.headers.get("x-contract-pricing-sync-token", "")
+    if not CONTRACT_PRICING_SYNC_TOKEN or not secrets.compare_digest(
+        provided_token, CONTRACT_PRICING_SYNC_TOKEN
+    ):
+        raise HTTPException(status_code=403, detail="Không được phép truy cập cấu hình giá.")
+    return {"config": contract_pricing_config(), "fetchedAt": now_iso()}
 
 
 @app.get("/api/contract-pricing")
@@ -8455,8 +8961,13 @@ def list_orders(forceRefresh: bool = False) -> dict[str, Any]:
         normalize_text(item.get("tenChuongTrinh")): str(item.get("id") or "")
         for item in promotion_records()
     }
+    benefits_by_order: dict[str, list[dict[str, Any]]] = {}
+    for item in benefit_usage:
+        oid = str(item.get("donHangId") or "")
+        if oid:
+            benefits_by_order.setdefault(oid, []).append(item)
     for row in rows:
-        related = [item for item in benefit_usage if str(item.get("donHangId") or "") == str(row.get("id") or "")]
+        related = benefits_by_order.get(str(row.get("id") or ""), [])
         voucher_ids = [
             str(item.get("maUuDai") or item.get("uuDaiId") or "")
             for item in related
@@ -8569,6 +9080,7 @@ def create_incident_report(request: Request, payload: IncidentReportInput) -> di
             status_code=503,
             detail="Không thể ghi biên bản vào Google Sheet. Hãy kiểm tra quyền Editor của service account.",
         ) from exc
+    invalidate_incident_cache()
     log_action(
         request,
         "create_incident_report",
@@ -8661,6 +9173,7 @@ def link_incident_payroll_deduction(
     month_column = INCIDENT_HEADERS.index("truLuongThang") + 1
     month_cell = gspread.utils.rowcol_to_a1(row_number, month_column)
     worksheet.update(month_cell, [[payload.month]], value_input_option="RAW")
+    invalidate_incident_cache()
     log_action(
         request,
         "link_incident_payroll_deduction",
@@ -8722,6 +9235,7 @@ def revoke_incident_payroll_deduction(incident_id: str, request: Request) -> dic
     month_column = INCIDENT_HEADERS.index("truLuongThang") + 1
     month_cell = gspread.utils.rowcol_to_a1(row_number, month_column)
     worksheet.update(month_cell, [[""]], value_input_option="RAW")
+    invalidate_incident_cache()
     log_action(
         request,
         "revoke_incident_payroll_deduction",
